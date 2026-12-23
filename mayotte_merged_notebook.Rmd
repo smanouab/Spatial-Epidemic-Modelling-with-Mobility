@@ -1,0 +1,1740 @@
+---
+title: "Spatial Epidemic Dynamics in Mayotte"
+subtitle: "Companion notebook: daily confirmed COVID-19 cases by commune, March 2020 to January 2022"
+author: "S. M. Manou-Abi and J. Balicchi (code companion)"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+params:
+  data_file: "SERIE-SPATIAL.xlsx"
+  map_file: "communes-976-mayotte.geojson"
+  si_file: "Serial-Interval1.csv"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.width = 7.2, fig.height = 3.4, dpi = 300, dev = "png",
+  fig.path = "figures_notebook/", fig.align = "center"
+)
+invisible(Sys.setlocale("LC_TIME", "C"))   # English month names on the axes
+```
+
+# Purpose
+
+This notebook produces the numbers, tables and figures of the article from a single data
+source, the workbook `SERIE-SPATIAL.xlsx`: daily confirmed COVID-19 cases in Mayotte by commune
+of residence from 9 March 2020 to 11 January 2022 (sheet `SERIE`) and the surveillance
+dashboard of 8 January 2022 (sheet `Feuil2`). It covers:
+
+- the monthly and cumulative incidence by commune, as a table and as maps;
+- the classification of the 17 communes into patches;
+- a mixture of alpha-stable distributions fitted to serial-interval data, and the time-varying
+  reproduction number of the island, of the communes and of the patches computed with the
+  resulting generation time;
+- the basic reproduction number of the SEIARS patch model and its dependence on mobility;
+- the reconstruction of the state $(S_i, E_i, I_i, A_i, R_i)$ of each patch and of its monthly
+  transmission rate;
+- the sensitivity of these estimates to mobility;
+- stochastic simulations of the patch model over the second and third waves;
+- the continuous-time Markov chain of the patch model: a numerical illustration of its law of
+  large numbers and of its central limit theorem, its maximum-likelihood estimators on
+  simulated trajectories, and the maximum-likelihood estimates of the transmission rates for
+  Mayotte with their standard errors.
+
+The modelling choices are gathered in the lists `par0` (patch model) and `pars_chain`
+(simulations of the Markov chain). The workbook must be in the same folder
+as this notebook (under the name `SERIE-SPATIAL.xlsx` or `SERIE-SPATIAL1.xlsx`), or its path
+given through the `data_file` parameter. The maps use the file
+`communes-976-mayotte.geojson` (outlines of the communes, simplified from the French official
+geographic API, geo.api.gouv.fr); without it, the communes are drawn as squares. The serial
+intervals are read from `Serial-Interval1.csv` (parameter `si_file`), a data set assembled by
+merging the serial-interval data reported by Xu et al. (2020), Hajjaji et al. (2025) and He et
+al. (2020); without this file the mixture published in Hajjaji, Manou-Abi and Slaoui (2025)
+is used. In the code the patches are indexed by `p`; the
+article writes $i$.
+
+```{r packages}
+library(readxl)    # reading the workbook
+library(deSolve)   # numerical integration of the ODE systems
+library(ggplot2)   # figures
+```
+
+```{r helpers}
+# Colour-blind-safe palette (Okabe-Ito) and a common figure theme
+okabe <- c(blue = "#0072B2", orange = "#E69F00", green = "#009E73", vermillion = "#D55E00",
+           purple = "#CC79A7", sky = "#56B4E9", black = "#000000", grey = "#7F7F7F")
+# one colour per patch, reused in every figure
+cols_patch <- c("Mamoudzou" = okabe[["vermillion"]], "Koungou" = okabe[["blue"]],
+                "Other communes" = okabe[["green"]], "Rest of the island" = okabe[["purple"]],
+                "Mayotte" = okabe[["black"]])
+theme_paper <- function(base_size = 9) {
+  theme_classic(base_size = base_size) +
+    theme(axis.text = element_text(size = base_size - 2, colour = "black"),
+          axis.title = element_text(size = base_size),
+          plot.title = element_text(size = base_size, face = "plain", hjust = 0),
+          legend.title = element_blank(), legend.text = element_text(size = base_size - 1),
+          legend.position = "top", legend.justification = "left",
+          legend.key.height = unit(8, "pt"), legend.margin = margin(0, 0, 0, 0),
+          strip.background = element_blank(),
+          strip.text = element_text(size = base_size, hjust = 0),
+          plot.margin = margin(6, 8, 4, 4))
+}
+kfmt <- function(x) ifelse(is.na(x), NA, ifelse(abs(x) >= 1000, paste0(x / 1000, "k"), as.character(x)))
+dir.create("outputs_spatial", showWarnings = FALSE)
+
+# Data file: the `data_file` parameter, or the workbook under its other usual name
+data_file <- params$data_file
+if (!file.exists(data_file) && file.exists("SERIE-SPATIAL1.xlsx")) data_file <- "SERIE-SPATIAL1.xlsx"
+stopifnot("workbook SERIE-SPATIAL.xlsx not found: set the data_file parameter" = file.exists(data_file))
+set.seed(20220111)
+```
+
+# Data
+
+```{r data}
+serie <- as.data.frame(read_excel(data_file, sheet = "SERIE"))
+serie$Date <- as.Date(serie$Date)
+
+# Dashboard sheet (week ending 8 January 2022): cumulative cases, incidence, reproduction number
+dash_raw <- suppressMessages(as.data.frame(read_excel(data_file, sheet = "Feuil2",
+                                                      col_names = FALSE, skip = 2)))
+dash <- data.frame(category = dash_raw[[1]], name = dash_raw[[2]],
+                   cum_cases = as.numeric(dash_raw[[6]]),
+                   incidence_100k = as.numeric(dash_raw[[9]]),
+                   R_dashboard = as.numeric(dash_raw[[15]]), R_dashboard_CI = dash_raw[[16]])
+communes <- dash[dash$category == "Commune", ]
+# Population implied by the dashboard: cumulative cases / cumulative incidence
+communes$population <- round(communes$cum_cases / communes$incidence_100k * 1e5)
+commune_cols <- paste0(communes$name, "_cas")
+village_cols <- grep("_casV$", names(serie), value = TRUE)
+stopifnot(all(commune_cols %in% names(serie)), !anyNA(serie), all(serie[, -1] >= 0))
+
+n_days <- nrow(serie)
+tot_all <- sum(serie$Nouveaux_cas); tot_com <- sum(serie[, commune_cols])
+c(first_day = format(min(serie$Date)), last_day = format(max(serie$Date)), days = n_days,
+  communes = length(commune_cols), villages = length(village_cols),
+  cases_total = tot_all, cases_with_commune = tot_com,
+  share_without_commune = round(1 - tot_com / tot_all, 3),
+  population_total = sum(communes$population))
+```
+
+The commune columns add up to fewer cases than the island total: about
+`r round(100 * (1 - tot_com / tot_all))`% of the confirmed cases have no commune of residence.
+All spatial analyses below use the cases with a known commune. The cumulative counts of the
+daily series up to 8 January 2022 equal those of the dashboard sheet for every commune:
+
+```{r data-check}
+cum_series <- colSums(serie[serie$Date <= as.Date("2022-01-08"), commune_cols])
+stopifnot(all(cum_series == communes$cum_cases))
+communes$cases_total <- colSums(serie[, commune_cols])
+communes$cum_incidence_10k <- round(communes$cases_total / communes$population * 1e4)
+knitr::kable(communes[order(-communes$population),
+                      c("name", "population", "cases_total", "cum_incidence_10k")],
+             row.names = FALSE, col.names = c("Commune", "Population (implied)", "Cases, 9 Mar 2020 to 11 Jan 2022",
+                                              "Cumulative incidence per 10 000"),
+             caption = "Communes of Mayotte: population implied by the dashboard and confirmed cases.")
+```
+
+```{r monthly}
+month <- format(serie$Date, "%Y-%m")
+monthly_commune <- rowsum(as.matrix(serie[, commune_cols]), month)       # months x communes
+colnames(monthly_commune) <- communes$name
+monthly_inc <- sweep(monthly_commune, 2, communes$population, "/") * 1e4  # per 10 000 inhabitants
+write.csv(round(monthly_inc, 2), "outputs_spatial/monthly_incidence_per_10000_by_commune.csv")
+round(range(monthly_inc), 1)
+```
+
+```{r fig-heatmap, fig.height=3.6, fig.cap="Monthly confirmed cases per 10 000 inhabitants by commune, March 2020 to January 2022 (January 2022: 1 to 11 January). Communes are ordered by population; the colour scale is logarithmic."}
+# Methods:
+# 1. Daily confirmed cases by commune of residence are summed by calendar month.
+# 2. Counts are divided by the commune population implied by the dashboard sheet, per 10 000.
+# 3. Communes are ordered by population; colour is on a log10(1 + x) scale.
+# 4. March 2020 starts on 9 March and January 2022 stops on 11 January.
+hm <- as.data.frame(as.table(monthly_inc)); names(hm) <- c("month", "commune", "inc")
+hm$commune <- factor(hm$commune, levels = communes$name[order(communes$population)])
+hm$month_date <- as.Date(paste0(hm$month, "-01"))
+ggplot(hm, aes(month_date, commune, fill = inc)) +
+  geom_tile(colour = "white", linewidth = 0.2) +
+  scale_fill_viridis_c(option = "magma", direction = -1, trans = "log1p",
+                       breaks = c(0, 5, 25, 100, 400), name = "Cases per 10 000") +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %y", expand = c(0, 0)) +
+  labs(x = NULL, y = NULL) + theme_paper() +
+  theme(legend.position = "right", legend.title = element_text(size = 8),
+        axis.line = element_blank(), axis.ticks.y = element_blank())
+```
+
+## Maps of the incidence by commune
+
+The monthly incidence is also shown as maps. The outlines of the 17 communes come from the
+French official geographic API (geo.api.gouv.fr), simplified to a tolerance of about 100 m;
+islets of less than 0.3 km2 are left out. The file is given through the `map_file` parameter
+(GeoJSON, one feature per commune, with the INSEE code in a property `code` or the commune
+name in `nom`). If the file is missing, each commune is drawn instead as a square placed
+approximately at its geographic position.
+
+```{r map-shapes}
+# Schematic position of each commune: column x from west to east, row y from north to south
+tile_grid <- data.frame(
+  name = c("Mtsamboro", "Bandraboua", "Acoua", "Koungou", "Mtsangamouji", "Tsingoni",
+           "Mamoudzou", "Dzaoudzi", "Chiconi", "Ouangani", "Dembeni", "Pamandzi", "Sada",
+           "Chirongui", "Bandrele", "Boueni", "KaniKeli"),
+  code = c("MTB", "BDB", "ACO", "KOU", "MTG", "TSI", "MAM", "DZA", "CHC", "OUA", "DEM", "PAM",
+           "SAD", "CHG", "BDL", "BOU", "KAN"),
+  insee = c("97612", "97602", "97601", "97610", "97613", "97617", "97611", "97608", "97605",
+            "97614", "97607", "97615", "97616", "97606", "97603", "97604", "97609"),
+  x = c(1, 2, 1, 3, 1, 2, 3, 4.4, 1, 2, 3, 4.4, 1, 2, 3, 1, 2),
+  y = c(1, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 6, 6))
+stopifnot(setequal(tile_grid$name, communes$name), !anyDuplicated(tile_grid[, c("x", "y")]))
+
+# Squares of the tile map, as polygons (one row per corner)
+tile_shapes <- do.call(rbind, lapply(seq_len(nrow(tile_grid)), function(i) {
+  h <- 0.47
+  data.frame(name = tile_grid$name[i], piece = tile_grid$name[i],
+             px = tile_grid$x[i] + c(-h, h, h, -h), py = -tile_grid$y[i] + c(-h, -h, h, h))
+}))
+
+# Commune outlines from a GeoJSON file (outer ring of each polygon)
+read_boundaries <- function(file) {
+  key <- function(s) gsub("[^a-z]", "", tolower(iconv(s, "UTF-8", "ASCII//TRANSLIT")))
+  gj <- jsonlite::fromJSON(file, simplifyVector = FALSE)
+  out <- lapply(gj$features, function(f) {
+    pr <- f$properties
+    nm <- if (!is.null(pr$code) && pr$code %in% tile_grid$insee) {
+      tile_grid$name[match(pr$code, tile_grid$insee)]
+    } else {
+      lab <- if (!is.null(pr$nom)) pr$nom else pr$name
+      tile_grid$name[match(key(lab), key(tile_grid$name))]
+    }
+    if (length(nm) != 1 || is.na(nm)) return(NULL)
+    polys <- if (f$geometry$type == "Polygon") list(f$geometry$coordinates) else f$geometry$coordinates
+    do.call(rbind, lapply(seq_along(polys), function(j) {
+      xy <- do.call(rbind, lapply(polys[[j]][[1]], function(pt) c(pt[[1]], pt[[2]])))
+      data.frame(name = nm, piece = paste(nm, j), px = xy[, 1], py = xy[, 2])
+    }))
+  })
+  out <- do.call(rbind, out)
+  stopifnot("the boundary file must contain the 17 communes" = setequal(out$name, tile_grid$name))
+  out
+}
+shapes <- NULL
+if (nzchar(params$map_file) && file.exists(params$map_file) && requireNamespace("jsonlite", quietly = TRUE))
+  shapes <- tryCatch(read_boundaries(params$map_file),
+                     error = function(e) { message("Boundary file not used: ", conditionMessage(e)); NULL })
+true_map <- !is.null(shapes)
+if (!true_map) shapes <- tile_shapes
+# label position: centroid of the largest piece of each commune
+poly_area <- function(x, y) { n <- length(x); sum(x[-n] * y[-1] - x[-1] * y[-n]) / 2 }
+poly_centroid <- function(x, y) {
+  if (x[1] != x[length(x)] || y[1] != y[length(y)]) { x <- c(x, x[1]); y <- c(y, y[1]) }
+  n <- length(x); cr <- x[-n] * y[-1] - x[-1] * y[-n]; a <- sum(cr) / 2
+  c((sum((x[-n] + x[-1]) * cr)) / (6 * a), (sum((y[-n] + y[-1]) * cr)) / (6 * a), abs(a))
+}
+cen <- do.call(rbind, lapply(split(shapes, shapes$piece), function(d)
+  data.frame(name = d$name[1], t(setNames(poly_centroid(d$px, d$py), c("cx", "cy", "area"))))))
+centres <- do.call(rbind, lapply(split(cen, cen$name), function(d) d[which.max(d$area), c("name", "cx", "cy")]))
+centres$code <- tile_grid$code[match(centres$name, tile_grid$name)]
+if (true_map) {                       # labels of Petite-Terre and Chiconi are moved off the coast (degrees)
+  nudge <- rbind(Dzaoudzi = c(0.040, 0.014), Pamandzi = c(0.042, -0.020), Chiconi = c(-0.030, 0.004))
+  k <- match(rownames(nudge), centres$name)
+  centres$cx[k] <- centres$cx[k] + nudge[, 1]; centres$cy[k] <- centres$cy[k] + nudge[, 2]
+}
+# labels: plain text on the squares, text on a light box on the true outlines
+map_labels <- function(lab, label_size = 7) {
+  if (true_map) geom_label(data = lab, aes(cx, cy, label = text), size = label_size / .pt, lineheight = 0.9,
+                           fill = alpha("white", 0.75), colour = "black", label.size = 0,
+                           label.padding = unit(1.2, "pt"), label.r = unit(1, "pt"))
+  else geom_text(data = lab, aes(cx, cy, label = text, colour = dark), size = label_size / .pt,
+                 lineheight = 0.9, show.legend = FALSE)
+}
+c(map = if (true_map) "commune outlines" else "schematic tile map", communes = nrow(centres))
+
+# Map of one value per commune (and per panel). Monthly maps: log10(1 + x) colour scale with
+# common limits; `trans = "identity"` gives a linear scale.
+shapes$ord <- seq_len(nrow(shapes))
+inc_limits <- c(0, max(monthly_inc))
+commune_map <- function(df, limits = inc_limits, breaks = c(0, 5, 25, 100, 400), trans = "log1p",
+                        label = c("code", "name", "code_value", "none"), label_size = 7) {
+  label <- match.arg(label)
+  df$id <- seq_len(nrow(df))
+  poly <- merge(shapes, df, by = "name")
+  poly <- poly[order(poly$id, poly$ord), ]                 # keep the drawing order of each outline
+  poly$grp <- paste(poly$id, poly$piece)
+  lab <- merge(centres, df, by = "name")
+  lab$text <- switch(label, code = lab$code, name = paste0(lab$name, "\n", round(lab$value)),
+                     code_value = paste0(lab$code, "\n", round(lab$value)), none = "")
+  f <- if (trans == "log1p") log1p else identity
+  lab$dark <- f(lab$value) / f(limits[2]) > 0.45           # white text on dark colours
+  ggplot(poly, aes(px, py)) +
+    geom_polygon(aes(group = grp, fill = value), colour = if (true_map) "grey30" else "white",
+                 linewidth = if (true_map) 0.15 else 0.3) +
+    (if (label != "none") map_labels(lab, label_size)) +
+    scale_colour_manual(values = c(`FALSE` = "black", `TRUE` = "white")) +
+    scale_fill_viridis_c(option = "magma", direction = -1, trans = trans, limits = limits,
+                         breaks = breaks, name = "Cases per 10 000") +
+    (if (true_map) coord_quickmap(clip = "off") else coord_equal()) +
+    theme_void(base_size = 9) +
+    theme(strip.text = element_text(size = 9, hjust = 0, margin = margin(2, 0, 3, 0)),
+          legend.title = element_text(size = 8), legend.text = element_text(size = 7),
+          plot.margin = margin(4, 4, 4, 4))
+}
+monthly_map <- function(sel) {
+  df <- hm[hm$month %in% sel, c("commune", "month", "inc")]
+  names(df) <- c("name", "month", "value")
+  df$name <- as.character(df$name)
+  df$panel <- factor(format(as.Date(paste0(df$month, "-01")), "%B %Y"),
+                     levels = format(as.Date(paste0(sel, "-01")), "%B %Y"))
+  commune_map(df, label = if (true_map) "none" else "code") + facet_wrap(~panel, ncol = 4) +
+    theme(legend.position = "bottom", legend.key.width = unit(38, "pt"),
+          legend.key.height = unit(7, "pt"), legend.title = element_text(vjust = 0.9))
+}
+all_months <- rownames(monthly_inc)
+map_sel <- list(all_months[1:8], all_months[9:16], all_months[17:23])
+sapply(map_sel, function(s) paste(range(s), collapse = " to "))
+```
+
+```{r commune-codes}
+knitr::kable(tile_grid[order(tile_grid$name), c("name", "code", "insee")], row.names = FALSE,
+             col.names = c("Commune", "Code", "INSEE code"), caption = "Three-letter codes used on the maps.")
+```
+
+```{r fig-map-2020, fig.width=6.2, fig.height=5.3, fig.cap="Monthly confirmed COVID-19 cases per 10 000 inhabitants by commune in Mayotte, March to October 2020 (March 2020: from 9 March). The colour scale is logarithmic and common to the three monthly figures; the communes are named on the map of the cumulative incidence."}
+# Methods:
+# 1. Daily confirmed cases by commune of residence are summed by calendar month.
+# 2. Counts are divided by the commune population implied by the dashboard sheet, per 10 000.
+# 3. Commune outlines: French official geographic API (geo.api.gouv.fr), simplified to about
+#    100 m; without the boundary file each commune is a square at a schematic position.
+# 4. Colour is on a log10(1 + x) scale with the same limits in the three monthly figures.
+# 5. March 2020 starts on 9 March.
+monthly_map(map_sel[[1]])
+```
+
+```{r fig-map-2021a, fig.width=6.2, fig.height=5.3, fig.cap="Monthly confirmed COVID-19 cases per 10 000 inhabitants by commune in Mayotte, November 2020 to June 2021. Same representation and colour scale as in the previous figure."}
+# Methods:
+# 1. Daily confirmed cases by commune of residence are summed by calendar month.
+# 2. Counts are divided by the commune population implied by the dashboard sheet, per 10 000.
+# 3. Commune outlines: French official geographic API (geo.api.gouv.fr), simplified to about
+#    100 m; without the boundary file each commune is a square at a schematic position.
+# 4. Colour is on a log10(1 + x) scale with the same limits in the three monthly figures.
+monthly_map(map_sel[[2]])
+```
+
+```{r fig-map-2021b, fig.width=6.2, fig.height=5.3, fig.cap="Monthly confirmed COVID-19 cases per 10 000 inhabitants by commune in Mayotte, July 2021 to January 2022 (January 2022: 1 to 11 January). Same representation and colour scale as in the two previous figures."}
+# Methods:
+# 1. Daily confirmed cases by commune of residence are summed by calendar month.
+# 2. Counts are divided by the commune population implied by the dashboard sheet, per 10 000.
+# 3. Commune outlines: French official geographic API (geo.api.gouv.fr), simplified to about
+#    100 m; without the boundary file each commune is a square at a schematic position.
+# 4. Colour is on a log10(1 + x) scale with the same limits in the three monthly figures.
+# 5. January 2022 stops on 11 January.
+monthly_map(map_sel[[3]])
+```
+
+```{r fig-map-cumulative, fig.width=5, fig.height=5.2, fig.cap="Cumulative confirmed COVID-19 cases per 10 000 inhabitants by commune, 9 March 2020 to 11 January 2022. Each commune carries its three-letter code and its cumulative incidence."}
+# Methods:
+# 1. Confirmed cases by commune of residence are summed from 9 March 2020 to 11 January 2022.
+# 2. The sum is divided by the commune population implied by the dashboard sheet, per 10 000.
+# 3. Commune outlines: French official geographic API (geo.api.gouv.fr), simplified to about
+#    100 m; without the boundary file each commune is a square at a schematic position.
+# 4. Colour is on a linear scale starting at zero; the number in each square is the value.
+cum_df <- data.frame(name = communes$name, value = communes$cases_total / communes$population * 1e4)
+stopifnot(all(round(cum_df$value) == communes$cum_incidence_10k))
+commune_map(cum_df, limits = c(0, max(cum_df$value)), breaks = c(0, 500, 1000, 1500),
+            trans = "identity", label = if (true_map) "code_value" else "name") +
+  theme(legend.position = "right", legend.key.height = unit(26, "pt"),
+        legend.key.width = unit(8, "pt"))
+```
+
+# Classification of the communes
+
+The communes are classified from two standardised variables, the cumulative number of
+confirmed cases and the population, by ascending hierarchical classification (Ward's
+criterion on Euclidean distances).
+
+```{r classification}
+X <- scale(cbind(cases = communes$cum_cases, population = communes$population))
+rownames(X) <- communes$name
+hc <- hclust(dist(X), method = "ward.D2")
+communes$cluster2 <- cutree(hc, 2); communes$cluster3 <- cutree(hc, 3)
+groups <- function(cl) tapply(communes$name, cl, paste, collapse = ", ")
+list(two_clusters = unname(groups(communes$cluster2)), three_clusters = unname(groups(communes$cluster3)))
+# robustness: other linkages and k-means
+same_groups <- sapply(c("complete", "average", "single"), function(meth) {
+  cl <- cutree(hclust(dist(X), meth), 3); all(table(cl, communes$cluster3) %in% c(0, 1, 15)) })
+same_groups
+km <- kmeans(X, centers = 3, nstart = 100)
+unname(tapply(communes$name, km$cluster, paste, collapse = ", "))
+pca <- prcomp(X)
+c(correlation_cases_population = round(cor(communes$cum_cases, communes$population), 3),
+  variance_share_axis1 = round(100 * pca$sdev[1]^2 / sum(pca$sdev^2), 1))
+```
+
+The hierarchical classification isolates Mamoudzou first, then Koungou; the 15 other communes
+form one group whatever the linkage. A $k$-means partition in three groups attaches Dzaoudzi
+to Koungou instead. The two variables are strongly correlated, so that the first principal
+axis carries almost all the variance: the classification is essentially a ranking by size.
+
+```{r fig-classification, fig.height=3.3, fig.cap="Classification of the 17 communes. Left: dendrogram (Ward's criterion on standardised cumulative cases and population). Right: the two variables, with the three groups of the dendrogram."}
+# Methods:
+# 1. Variables: cumulative confirmed cases to 8 January 2022 and population, both standardised.
+# 2. Ascending hierarchical classification with Ward's criterion on Euclidean distances.
+# 3. Left: dendrogram; right: raw variables on log scales, coloured by the three-group cut.
+grp_name <- c("Other communes", "Koungou", "Mamoudzou")[match(communes$cluster3, communes$cluster3[match(c("Acoua", "Koungou", "Mamoudzou"), communes$name)])]
+op <- par(mfrow = c(1, 2), mar = c(5.5, 3.2, 1.2, 0.6), cex = 0.62, mgp = c(2, 0.6, 0), las = 1, bty = "n")
+dend <- as.dendrogram(hc)
+dend <- dendrapply(dend, function(nd) { if (is.leaf(nd)) attr(nd, "nodePar") <- list(lab.col = cols_patch[[grp_name[match(attr(nd, "label"), communes$name)]]], pch = NA); nd })
+plot(dend, ylab = "Height (Ward)", main = "")
+par(mar = c(5.5, 4.4, 1.2, 0.6), mgp = c(3, 0.6, 0))
+plot(communes$population, communes$cum_cases, log = "xy", pch = 19, col = cols_patch[grp_name], axes = FALSE,
+     xlab = "", ylab = "Cumulative cases", xlim = c(5000, 130000), ylim = c(400, 12000))
+axis(1, at = c(5e3, 1e4, 2e4, 5e4, 1e5), labels = c("5k", "10k", "20k", "50k", "100k"))
+axis(2, at = c(500, 1000, 2000, 5000, 10000), labels = c("500", "1k", "2k", "5k", "10k"))
+title(xlab = "Population", line = 2)
+big <- communes$name %in% c("Mamoudzou", "Koungou", "Dzaoudzi", "Pamandzi", "Boueni", "Acoua")
+text(communes$population[big], communes$cum_cases[big], communes$name[big], pos = c(4, 4, 2, 3, 3, 1)[seq_len(sum(big))], cex = 0.95,
+     col = cols_patch[grp_name[big]])
+legend("bottomright", legend = c("Mamoudzou", "Koungou", "Other communes"), pch = 19, bty = "n",
+       col = cols_patch[c("Mamoudzou", "Koungou", "Other communes")])
+par(op)
+```
+
+## Quality and stability of the partition
+
+```{r classification-quality}
+# share of the total inertia carried by the partition in k groups of the Ward dendrogram
+tot_inertia <- sum(scale(X, scale = FALSE)^2)
+inertia_share <- sapply(2:5, function(k) {
+  within <- sum(sapply(split(as.data.frame(X), cutree(hc, k)), function(d) sum(scale(d, scale = FALSE)^2)))
+  100 * (1 - within / tot_inertia) })
+class_tab <- data.frame(
+  groups = 2:5, between_group_inertia_percent = round(inertia_share, 1),
+  partition = sapply(2:5, function(k) paste(tapply(communes$name, cutree(hc, k), function(g)
+    if (length(g) > 2) paste(length(g), "communes") else paste(g, collapse = " + ")), collapse = " | ")))
+knitr::kable(class_tab, row.names = FALSE,
+             caption = "Ward classification on cumulative cases and population: share of the total inertia carried by the partition in k groups.")
+unname(tapply(communes$name, cutree(hc, 4), paste, collapse = ", "))
+```
+
+Two groups carry `r round(inertia_share[1], 1)`% of the inertia and three groups
+`r round(inertia_share[2], 1)`%; a fourth group only splits the 15 other communes into larger
+and smaller ones.
+
+## Classification of the monthly incidence profiles
+
+The classification above ranks the communes by size. As a complement, the communes are
+classified from the shape of their epidemic curve: the 23 monthly incidences per 10 000
+inhabitants, on a log(1 + x) scale, with Ward's criterion.
+
+```{r classification-profiles}
+Xp <- log1p(t(monthly_inc))                       # communes x months
+stopifnot(identical(rownames(Xp), communes$name))
+hcp <- hclust(dist(Xp), method = "ward.D2")
+communes$profile2 <- cutree(hcp, 2)
+profile_tab <- do.call(rbind, lapply(split(communes, communes$profile2), function(d)
+  data.frame(communes = paste(d$name, collapse = ", "), n = nrow(d), population = sum(d$population),
+             cum_incidence_10k = round(sum(d$cases_total) / sum(d$population) * 1e4),
+             range_incidence_10k = paste(range(d$cum_incidence_10k), collapse = " to "))))
+knitr::kable(profile_tab, row.names = FALSE,
+             caption = "Two groups of the Ward classification of the monthly incidence profiles.")
+round(rev(hcp$height)[1:4], 2)                    # heights of the last merges
+```
+
+The incidence profiles separate the communes with the highest cumulative incidence (west,
+south and Petite-Terre) from the others, and do not isolate Mamoudzou or Koungou: the patches
+used below are defined by the demographic weight of the communes, not by the shape of their
+epidemic curve.
+
+```{r patches}
+# Patch systems used in the rest of the notebook
+make_patches <- function(groups) {
+  Y <- sapply(groups, function(g) rowSums(serie[, paste0(g, "_cas"), drop = FALSE]))
+  N <- sapply(groups, function(g) sum(communes$population[match(g, communes$name)]))
+  list(names = names(groups), Y = Y, N = N, n = length(groups), pi = N / sum(N))
+}
+others <- setdiff(communes$name, c("Mamoudzou", "Koungou"))
+P3 <- make_patches(list("Mamoudzou" = "Mamoudzou", "Koungou" = "Koungou", "Other communes" = others))
+P2 <- make_patches(list("Mamoudzou" = "Mamoudzou", "Rest of the island" = c("Koungou", others)))
+patch_tab <- function(P) data.frame(patch = P$names, population = P$N, share = round(P$pi, 3),
+                                    cases = colSums(P$Y), cum_incidence_10k = round(colSums(P$Y) / P$N * 1e4))
+knitr::kable(rbind(cbind(system = "3 patches", patch_tab(P3)), cbind(system = "2 patches", patch_tab(P2))),
+             row.names = FALSE, caption = "Patches: population, share of the island population and confirmed cases.")
+```
+
+```{r fig-map-patches, fig.width=5.2, fig.height=3.5, fig.cap="The two patch systems: communes coloured by their patch (codes: see the table of codes above)."}
+# Methods:
+# 1. Three patches: Mamoudzou, Koungou and the 15 other communes (three-group cut of the dendrogram).
+# 2. Two patches: Mamoudzou and the rest of the island (two-group cut).
+# 3. Commune outlines: French official geographic API (geo.api.gouv.fr), simplified to about
+#    100 m; without the boundary file each commune is a square at a schematic position.
+pm <- rbind(data.frame(name = communes$name, system = "Three patches",
+                       patch = ifelse(communes$name %in% c("Mamoudzou", "Koungou"), communes$name, "Other communes")),
+            data.frame(name = communes$name, system = "Two patches",
+                       patch = ifelse(communes$name == "Mamoudzou", "Mamoudzou", "Rest of the island")))
+pm$system <- factor(pm$system, levels = c("Three patches", "Two patches"))
+poly_pm <- merge(shapes, pm, by = "name")
+poly_pm <- poly_pm[order(poly_pm$system, poly_pm$name, poly_pm$ord), ]
+poly_pm$grp <- paste(poly_pm$system, poly_pm$piece)
+ggplot(poly_pm, aes(px, py)) +
+  geom_polygon(aes(group = grp, fill = patch), colour = "white", linewidth = 0.3) +
+  (if (true_map) geom_label(data = merge(centres, pm, by = "name"), aes(cx, cy, label = code), size = 7 / .pt,
+                            fill = alpha("white", 0.75), colour = "black", label.size = 0,
+                            label.padding = unit(1.2, "pt"), label.r = unit(1, "pt"))
+   else geom_text(data = merge(centres, pm, by = "name"), aes(cx, cy, label = code), size = 7 / .pt, colour = "white")) +
+  scale_fill_manual(values = cols_patch, breaks = c("Mamoudzou", "Koungou", "Other communes", "Rest of the island")) +
+  facet_wrap(~system) + (if (true_map) coord_quickmap(clip = "off") else coord_equal()) +
+  theme_void(base_size = 9) +
+  theme(strip.text = element_text(size = 9, hjust = 0, margin = margin(2, 0, 3, 0)),
+        legend.position = "top", legend.justification = "left", legend.title = element_blank(),
+        legend.text = element_text(size = 8), legend.key.size = unit(9, "pt"), plot.margin = margin(4, 4, 4, 4))
+```
+
+# Time-varying reproduction number by patch
+
+## Generation time of the patch model
+
+The patch model takes its mean generation time from the mixture of two Gamma distributions fitted to Mayotte data in
+Manou-Abi, Slaoui and Balicchi (2022): weight 0.35 on a Gamma with shape 5.36 and rate 0.52,
+and weight 0.65 on a Gamma with shape 3.53 and rate 0.86. It is discretised by day; its mean
+sets the infectious period of the patch model, and it is used for the renewal-equation check of
+the reconstructed transmission rates.
+
+```{r serial-interval}
+si <- list(p = 0.35, shape1 = 5.36, rate1 = 0.52, shape2 = 3.53, rate2 = 0.86)
+si_cdf <- function(x) si$p * pgamma(x, si$shape1, si$rate1) + (1 - si$p) * pgamma(x, si$shape2, si$rate2)
+kmax <- 40
+w <- diff(si_cdf(c(0, 0.5 + 0:kmax))); w[1] <- 0; w <- w / sum(w)      # w[k + 1] = P(SI = k days)
+si_mean <- sum(0:kmax * w); si_sd <- sqrt(sum((0:kmax)^2 * w) - si_mean^2)
+round(c(mean = si_mean, sd = si_sd), 2)
+```
+
+## Serial interval and generation time: mixture of alpha-stable distributions
+
+The reproduction number is estimated with the non-parametric formula
+$R(t) = \Gamma(t) / \sum_{\tau \le t} g(\tau)\,\Gamma(t - \tau)$, where $\Gamma(t)$ is the number
+of new cases on day $t$ and $g$ the generation-time distribution. Following Hajjaji, Manou-Abi
+and Slaoui (2025), the serial interval (SI), negative values included, is modelled by a mixture
+of two alpha-stable distributions $S(\alpha, \beta, \gamma, \delta)$ (parametrisation 0), and
+$g$ is this mixture restricted to positive delays and discretised by day:
+$g(\tau) \propto F(\tau + 1/2) - F(\tau - 1/2)$, $\tau \ge 1$.
+
+```{r alpha-stable-functions}
+# Stable law S(alpha, beta, gamma, delta), parametrisation 0, by inversion of the characteristic
+# function: distribution function (Gil-Pelaez) and density (Simpson rule); alpha = 2 is Gaussian
+pstable0 <- function(x, alpha, beta, gamma, delta) {
+  if (alpha >= 2) return(pnorm(x, delta, gamma * sqrt(2)))
+  k <- beta * tan(pi * alpha / 2)
+  sapply(x, function(xx) {
+    f <- function(t) exp(-(gamma * t)^alpha) * sin(t * (delta - xx) - k * (gamma * t - (gamma * t)^alpha)) / t
+    0.5 - integrate(f, 0, 60 / gamma, subdivisions = 2000L, rel.tol = 1e-10)$value / pi })
+}
+dstable0 <- function(x, alpha, beta, gamma, delta, n = 4000) {
+  if (alpha >= 2) return(dnorm(x, delta, gamma * sqrt(2)))
+  U <- 50^(1 / alpha); u <- seq(0, U, length.out = n + 1)
+  wt <- c(1, rep(c(4, 2), length.out = n - 1), 1) * (U / n) / 3
+  ph <- beta * tan(pi * alpha / 2) * (u - u^alpha); z <- (x - delta) / gamma
+  as.vector(cos(outer(z, u) + rep(ph, each = length(z))) %*% (exp(-u^alpha) * wt)) / (pi * gamma)
+}
+if (requireNamespace("stabledist", quietly = TRUE)) {      # optional cross-check
+  xs <- c(-5, 0, 4, 9, 20)
+  stopifnot(max(abs(pstable0(xs, 1.9614, -0.8793, 2.0038, 4.2990) - stabledist::pstable(xs, 1.9614, -0.8793, 2.0038, 4.2990, pm = 0))) < 1e-5,
+            max(abs(dstable0(xs, 1.3, 0.7, 1.5, 3) - stabledist::dstable(xs, 1.3, 0.7, 1.5, 3, pm = 0))) < 1e-6)
+}
+mix_cdf <- function(m, x) m$w * do.call(pstable0, c(list(x), as.list(m$c1))) +
+  (1 - m$w) * do.call(pstable0, c(list(x), as.list(m$c2)))
+mix_pdf <- function(m, x) m$w * do.call(dstable0, c(list(x), as.list(m$c1))) +
+  (1 - m$w) * do.call(dstable0, c(list(x), as.list(m$c2)))
+gt_from <- function(m) { pk <- diff(mix_cdf(m, c(0, 0.5 + 0:kmax))); pk[1] <- 0; pk / sum(pk) }   # g[k + 1] = g(k days)
+
+# Maximum-likelihood fit of a mixture of two alpha-stable distributions (direct maximisation of
+# the likelihood from several starting points; alpha is restricted to [1.1, 2])
+fit_mix <- function(x, n_start = 6) {
+  old_seed <- get(".Random.seed", envir = globalenv()); on.exit(assign(".Random.seed", old_seed, envir = globalenv()))
+  set.seed(1); tb <- table(x); xv <- as.numeric(names(tb)); nv <- as.vector(tb)
+  nll <- function(th) { f <- th[1] * dstable0(xv, th[2], th[3], th[4], th[5]) + (1 - th[1]) * dstable0(xv, th[6], th[7], th[8], th[9])
+    if (any(!is.finite(f)) || any(f <= 0)) 1e10 else -sum(nv * log(f)) }
+  lo <- c(0.02, 1.1, -1, 0.3, -10, 1.1, -1, 0.3, -10); up <- c(0.98, 2, 1, 15, 25, 2, 1, 15, 25)
+  km <- kmeans(x, 2, nstart = 5); o <- order(km$centers)
+  base <- c(mean(km$cluster == o[1]), 1.8, 0, sd(x[km$cluster == o[1]]) / sqrt(2), km$centers[o[1]],
+            1.8, 0, sd(x[km$cluster == o[2]]) / sqrt(2), km$centers[o[2]])
+  best <- NULL
+  for (k in seq_len(n_start)) {
+    st <- if (k == 1) base else pmin(pmax(base * exp(rnorm(9, 0, 0.25)) + c(0, 0, runif(1, -0.6, 0.6), 0, rnorm(1), 0, runif(1, -0.6, 0.6), 0, rnorm(1)), lo + 1e-3), up - 1e-3)
+    r <- tryCatch(nlminb(st, nll, lower = lo, upper = up, control = list(iter.max = 400, eval.max = 800)), error = function(e) NULL)
+    if (!is.null(r) && (is.null(best) || r$objective < best$objective)) best <- r
+  }
+  th <- best$par; if (th[5] > th[9]) th <- c(1 - th[1], th[6:9], th[2:5])        # first component: smaller location
+  list(w = th[1], c1 = th[2:5], c2 = th[6:9], n = length(x), loglik = -best$objective, AIC = 2 * best$objective + 2 * 9)
+}
+```
+
+The serial-interval file merges the data reported by Xu et al. (2020), Hajjaji et al. (2025)
+and He et al. (2020). Three mixtures are compared: the fit to all its serial intervals (used
+for the results), the fit without the pairs whose identifier is marked `synthetic`, and the mixture
+published in Hajjaji, Manou-Abi and Slaoui (2025) for the 77 pairs of He et al. (EM-ML).
+
+```{r alpha-stable}
+si_published <- list(w = 0.8311, c1 = c(1.9614, -0.8793, 2.0038, 4.2990), c2 = c(2, 0, 2.2267, 13.5769), n = 77, loglik = NA, AIC = NA)
+si_data <- NULL
+if (nzchar(params$si_file) && file.exists(params$si_file)) {
+  d_si <- read.csv2(params$si_file, stringsAsFactors = FALSE)
+  si_data <- data.frame(si = as.numeric(d_si$serial_interval_mean_based), source = "file",
+                        synthetic = grepl("^synthetic", d_si$infectee_id))
+}
+if (is.null(si_data)) {
+  si_mix <- list("Published mixture (77 pairs of He et al.)" = si_published)
+  si_summary <- NULL
+} else {
+  si_summary <- do.call(rbind, lapply(list("All pairs" = rep(TRUE, nrow(si_data)), "Without 'synthetic' identifiers" = !si_data$synthetic,
+                                           "'Synthetic' identifiers only" = si_data$synthetic), function(k) {
+    x <- si_data$si[k]; if (!length(x)) return(NULL)
+    data.frame(n = length(x), mean = mean(x), sd = sd(x), median = median(x), min = min(x), max = max(x), percent_negative = 100 * mean(x < 0)) }))
+  si_mix <- list("All pairs" = fit_mix(si_data$si))
+  if (any(si_data$synthetic)) si_mix[["Without 'synthetic' identifiers"]] <- fit_mix(si_data$si[!si_data$synthetic])
+  si_mix[["Published mixture (77 pairs of He et al.)"]] <- si_published
+}
+c(pairs = if (is.null(si_data)) 0 else nrow(si_data),
+  synthetic_identifiers = if (is.null(si_data)) 0 else sum(si_data$synthetic))
+if (!is.null(si_summary)) knitr::kable(si_summary, digits = 2, caption = "Serial intervals (days) in the data files.")
+gt <- lapply(si_mix, gt_from)
+gt_tab <- do.call(rbind, lapply(names(si_mix), function(nm) { m <- si_mix[[nm]]; g <- gt[[nm]]; mu <- sum(0:kmax * g)
+  data.frame(fit = nm, n = m$n, weight1 = m$w, alpha1 = m$c1[1], beta1 = m$c1[2], gamma1 = m$c1[3], delta1 = m$c1[4],
+             alpha2 = m$c2[1], beta2 = m$c2[2], gamma2 = m$c2[3], delta2 = m$c2[4], loglik = m$loglik, AIC = m$AIC,
+             P_negative_SI = mix_cdf(m, 0), generation_time_mean = mu, generation_time_sd = sqrt(sum((0:kmax)^2 * g) - mu^2)) }))
+knitr::kable(gt_tab, digits = 3, row.names = FALSE,
+             caption = "Mixtures of two alpha-stable distributions for the serial interval: parameters, log-likelihood, probability of a negative value, and mean and standard deviation (days) of the generation time obtained after restriction to positive delays.")
+w_as <- gt[[1]]                          # generation time used for all reproduction numbers
+gt_mean_as <- gt_tab$generation_time_mean[1]
+```
+
+```{r fig-si, eval=!is.null(si_data), fig.height=2.7, fig.cap="Serial intervals and fitted mixtures of two alpha-stable distributions: all the pairs (left) and the pairs without a 'synthetic' identifier (right). Bars: observed proportions by day; line: fitted density."}
+# Methods:
+# 1. Serial intervals (days) read from the data files; one bar per day.
+# 2. Left: all pairs; right: pairs whose identifier is not marked 'synthetic'.
+# 3. Line: mixture of two alpha-stable distributions fitted by maximum likelihood to the
+#    pairs of the panel (parametrisation 0, alpha restricted to [1.1, 2]).
+sets <- list("All pairs" = si_data$si)
+if (any(si_data$synthetic)) sets[["Without 'synthetic' identifiers"]] <- si_data$si[!si_data$synthetic]
+bars <- do.call(rbind, lapply(names(sets), function(nm) { tb <- table(round(sets[[nm]]))
+  data.frame(set = paste0(nm, " (n = ", length(sets[[nm]]), ")"), day = as.numeric(names(tb)), prop = as.vector(tb) / length(sets[[nm]])) }))
+xg <- seq(min(si_data$si) - 2, max(si_data$si) + 2, by = 0.1)
+curves <- do.call(rbind, lapply(names(sets), function(nm)
+  data.frame(set = paste0(nm, " (n = ", length(sets[[nm]]), ")"), day = xg, dens = mix_pdf(si_mix[[nm]], xg))))
+bars$set <- factor(bars$set, levels = unique(bars$set)); curves$set <- factor(curves$set, levels = levels(bars$set))
+ggplot(bars, aes(day, prop)) +
+  geom_col(aes(fill = "Observed"), width = 0.85) +
+  geom_line(data = curves, aes(day, dens, colour = "Fitted mixture"), linewidth = 0.5) +
+  scale_fill_manual(values = c("Observed" = okabe[["sky"]])) + scale_colour_manual(values = c("Fitted mixture" = "black")) +
+  facet_wrap(~set, nrow = 1) + labs(x = "Serial interval (days)", y = "Proportion") + theme_paper()
+```
+
+## Estimator on a sliding window
+
+The daily ratio is noisy. With $I_t$ the number of new cases on day $t$ and
+$\Lambda_t = \sum_{k \ge 1} p(k) I_{t-k}$ the infection pressure, the formula is applied to sums
+over a window of $\tau$ days, $R_t = \sum I_s / \sum \Lambda_s$; with a Gamma$(a, b)$ prior this
+is the posterior mean of Cori et al. (2013), which also gives a credible interval:
+
+$$R_t \mid I \sim \text{Gamma}\Bigl(a + \sum_{s=t-\tau+1}^{t} I_s,\;
+\bigl(1/b + \sum_{s=t-\tau+1}^{t} \Lambda_s\bigr)^{-1}\Bigr).$$
+
+```{r cori}
+cori <- function(inc, w, tau = 7, prior_shape = 1, prior_scale = 5) {
+  n <- length(inc); K <- length(w) - 1
+  Lam <- vapply(seq_len(n), function(t) if (t == 1) 0 else { k <- 1:min(K, t - 1); sum(w[k + 1] * inc[t - k]) }, numeric(1))
+  cs <- function(x) { z <- cumsum(x); z - c(rep(0, tau), z[seq_len(n - tau)]) }   # sliding sums
+  shape <- prior_shape + cs(inc); scale <- 1 / (1 / prior_scale + cs(Lam))
+  out <- data.frame(mean = shape * scale, lower = qgamma(0.025, shape, scale = scale),
+                    upper = qgamma(0.975, shape, scale = scale), cases_window = cs(inc))
+  out[seq_len(tau), ] <- NA
+  out
+}
+```
+
+## Check against the dashboard of 8 January 2022
+
+```{r cori-dashboard}
+i8 <- which(serie$Date == as.Date("2022-01-08"))
+cmp <- do.call(rbind, lapply(c("Nouveaux_cas", commune_cols), function(v) {
+  r <- cori(serie[[v]], w_as)[i8, ]
+  data.frame(series = if (v == "Nouveaux_cas") "Mayotte" else sub("_cas$", "", v),
+             R_notebook = round(r$mean, 2), CI_notebook = sprintf("[%.2f-%.2f]", r$lower, r$upper))
+}))
+cmp$R_dashboard <- c(dash$R_dashboard[dash$category == "Total"], communes$R_dashboard)
+cmp$CI_dashboard <- c(dash$R_dashboard_CI[dash$category == "Total"], communes$R_dashboard_CI)
+cmp$ratio <- round(cmp$R_notebook / cmp$R_dashboard, 2)
+knitr::kable(cmp, row.names = FALSE,
+             caption = "Reproduction number on 8 January 2022 (7-day window): this notebook, with the alpha-stable mixture generation time, and the dashboard sheet.")
+dash_check <- c(correlation = cor(cmp$R_notebook[-1], cmp$R_dashboard[-1]),
+                mean_ratio = mean(cmp$ratio[-1]), sd_ratio = sd(cmp$ratio[-1]))
+round(dash_check, 3)
+# mean of a single-Gamma serial interval (same shape 2.3) that reproduces the dashboard value for Mayotte
+f_mu <- function(mu) { wg <- diff(pgamma(c(0, 0.5 + 0:kmax), 2.3, 2.3 / mu)); wg[1] <- 0
+  cori(serie$Nouveaux_cas, wg / sum(wg))[i8, "mean"] - cmp$R_dashboard[1] }
+si_dash <- uniroot(f_mu, c(2, 8))$root; round(si_dash, 1)
+```
+
+The two sets of estimates rank the communes identically (correlation
+`r round(dash_check[["correlation"]], 3)`), but the notebook values are about
+`r round(100 * (dash_check[["mean_ratio"]] - 1))`% higher. The dashboard therefore uses a
+shorter serial interval: a mean of about `r round(si_dash, 1)` days reproduces its value for
+the whole island, against `r round(gt_mean_as, 1)` days for the alpha-stable mixture.
+
+## Reproduction number by patch
+
+```{r cori-patches}
+rt_patch <- function(P) do.call(rbind, lapply(seq_len(P$n), function(j)
+  cbind(date = serie$Date, patch = P$names[j], cori(P$Y[, j], w_as))))
+rt3 <- rt_patch(P3); rt2 <- rt_patch(P2)
+rt_all <- cbind(date = serie$Date, patch = "Mayotte", cori(serie$Nouveaux_cas, w_as))
+# estimates are kept when the window holds at least 12 cases
+rt3$ok <- !is.na(rt3$cases_window) & rt3$cases_window >= 12
+peak_R <- function(d, from, to) { z <- d[d$date >= as.Date(from) & d$date <= as.Date(to) & d$cases_window >= 12 & !is.na(d$mean), ]
+  z <- z[which.max(z$mean), ]; sprintf("%.2f [%.2f-%.2f] on %s", z$mean, z$lower, z$upper, format(z$date, "%d %b %Y")) }
+waves <- data.frame(wave = c("First (2020)", "Second (early 2021)", "Third (end 2021)"),
+                    from = c("2020-04-01", "2021-01-01", "2021-12-01"), to = c("2020-06-30", "2021-03-15", "2022-01-11"))
+peak_tab <- do.call(rbind, lapply(seq_len(nrow(waves)), function(i)
+  data.frame(wave = waves$wave[i], t(sapply(c(P3$names, "Mayotte"), function(pn) {
+    d <- if (pn == "Mayotte") rt_all else rt3[rt3$patch == pn, ]; peak_R(d, waves$from[i], waves$to[i]) })), check.names = FALSE)))
+knitr::kable(peak_tab, row.names = FALSE, caption = "Largest weekly reproduction number of each wave (windows with at least 12 cases), posterior mean and 95% credible interval.")
+```
+
+```{r rt-island}
+# island-wide reproduction number under each mixture
+rt_fits <- do.call(rbind, lapply(names(gt), function(nm)
+  cbind(date = serie$Date, fit = nm, cori(serie$Nouveaux_cas, gt[[nm]]))))
+rt_fits$ok <- !is.na(rt_fits$cases_window) & rt_fits$cases_window >= 12
+rtA <- rt_fits[rt_fits$fit == names(gt)[1], ]
+island_R <- function(from, to, fun, d = rtA) { z <- d[d$ok & d$date >= as.Date(from) & d$date <= as.Date(to), ]
+  k <- fun(z$mean); sprintf("%.2f [%.2f-%.2f] on %s", z$mean[k], z$lower[k], z$upper[k], format(z$date[k], "%d %b %Y")) }
+island_marks <- c(first_estimate = island_R("2020-03-09", "2020-04-15", function(x) 1),
+                  max_first_wave = island_R("2020-04-01", "2020-06-30", which.max),
+                  min_June_2020 = island_R("2020-06-01", "2020-07-15", which.min),
+                  max_second_wave = island_R("2021-01-01", "2021-03-15", which.max),
+                  min_spring_2021 = island_R("2021-03-01", "2021-06-30", which.min),
+                  max_third_wave = island_R("2021-12-01", "2022-01-11", which.max),
+                  last_day = island_R("2022-01-11", "2022-01-11", function(x) 1))
+island_marks
+share_below_1 <- mean(rtA$mean[rtA$ok] < 1); round(share_below_1, 3)
+# sensitivity of the reproduction number to the serial-interval data
+rt_sens <- do.call(rbind, lapply(names(gt), function(nm) { d <- rt_fits[rt_fits$fit == nm, ]
+  data.frame(fit = nm, generation_time_mean = gt_tab$generation_time_mean[gt_tab$fit == nm],
+             R_first_wave_max = island_R("2020-04-01", "2020-06-30", which.max, d),
+             R_second_wave_max = island_R("2021-01-01", "2021-03-15", which.max, d),
+             R_8_Jan_2022 = island_R("2022-01-08", "2022-01-08", function(x) 1, d),
+             median_ratio_to_first = median(d$mean[rtA$ok] / rtA$mean[rtA$ok])) }))
+knitr::kable(rt_sens, digits = 2, row.names = FALSE,
+             caption = "Island-wide reproduction number under each mixture: mean generation time (days), largest weekly value of the first and second waves, value on 8 January 2022 and median ratio to the first row.")
+```
+
+```{r fig-rt-island, fig.height=2.9, fig.cap="Effective reproduction number in Mayotte, March 2020 to January 2022, with the generation time derived from each mixture of alpha-stable distributions. Seven-day window, posterior mean and 95% credible band; windows with fewer than 12 cases are not shown and values above 5 are cut."}
+# Methods:
+# 1. Daily confirmed cases of the whole island (all cases of the series).
+# 2. Generation time: mixture of two alpha-stable distributions fitted to the serial intervals,
+#    restricted to positive delays and discretised by day; one panel per mixture.
+# 3. R(t) = cases / infection pressure, summed over a 7-day sliding window, Gamma(1, 5) prior.
+# 4. Windows with fewer than 12 cases are left out; the y-axis is cut at 5.
+d_rt <- rt_fits[rt_fits$ok, ]
+lab_rt <- setNames(paste0(LETTERS[seq_along(gt)], "   ", sub(" \\(77 pairs of He et al.\\)", "", names(gt))), names(gt))
+d_rt$panel <- factor(lab_rt[d_rt$fit], levels = lab_rt)
+d_rt$run <- with(d_rt, ave(as.numeric(date), fit, FUN = function(x) cumsum(c(1, diff(x) > 1))))   # break at dropped windows
+ggplot(d_rt, aes(date, mean, group = interaction(fit, run))) +
+  geom_ribbon(aes(ymin = lower, ymax = pmin(upper, 5)), fill = okabe[["sky"]], alpha = 0.5) +
+  geom_line(colour = okabe[["blue"]], linewidth = 0.4) +
+  geom_hline(yintercept = 1, linetype = "dashed", linewidth = 0.3) +
+  facet_wrap(~panel, nrow = 1) + coord_cartesian(ylim = c(0, 5)) +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b %y") +
+  labs(x = NULL, y = "Effective reproduction number") + theme_paper()
+```
+
+```{r fig-rt, fig.height=4.6, fig.cap="Three-patch system. Top: weekly confirmed cases per 10 000 inhabitants. Bottom: instantaneous reproduction number (7-day window, posterior mean and 95% credible band; windows with fewer than 12 cases are not shown). The dashed line marks the threshold 1."}
+# Methods:
+# 1. Daily cases with a known commune are summed by patch (Mamoudzou, Koungou, 15 other communes).
+# 2. Top: weekly sums divided by the patch population, per 10 000 inhabitants.
+# 3. Bottom: Cori et al. estimator on a 7-day sliding window, Gamma(1, 5) prior,
+#    generation time from the alpha-stable mixture fitted to the serial intervals.
+# 4. Estimates from windows with fewer than 12 cases are left out; the y-axis is cut at 4.
+week <- as.Date(cut(serie$Date, "week"))
+wk <- do.call(rbind, lapply(seq_len(P3$n), function(j) {
+  s <- tapply(P3$Y[, j], week, sum)
+  data.frame(date = as.Date(names(s)), patch = P3$names[j], value = as.numeric(s) / P3$N[j] * 1e4,
+             lower = NA, upper = NA, panel = "Weekly cases per 10 000 inhabitants") }))
+rr <- with(rt3[rt3$ok, ], data.frame(date = date, patch = patch, value = pmin(mean, 4), lower = pmin(lower, 4), upper = upper,
+                                    panel = "Reproduction number R(t)"))
+# break the lines where windows were dropped
+rr$grp <- paste(rr$patch, cumsum(c(1, diff(as.numeric(rr$date)) != 1)))
+wk$grp <- wk$patch
+both <- rbind(wk, rr); both$panel <- factor(both$panel, levels = unique(both$panel))
+both$patch <- factor(both$patch, levels = P3$names)
+ggplot(both, aes(date, value, colour = patch, group = grp)) +
+  geom_hline(data = data.frame(panel = factor("Reproduction number R(t)", levels = levels(both$panel)), y = 1),
+             aes(yintercept = y), linetype = 2, colour = okabe[["grey"]], linewidth = 0.4) +
+  geom_ribbon(aes(ymin = lower, ymax = pmin(upper, 4), fill = patch), alpha = 0.18, colour = NA) +
+  geom_line(linewidth = 0.5) +
+  facet_wrap(~panel, ncol = 1, scales = "free_y") +
+  scale_colour_manual(values = cols_patch) + scale_fill_manual(values = cols_patch, guide = "none") +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %y") +
+  coord_cartesian(ylim = c(0, NA)) +
+  labs(x = NULL, y = NULL) + theme_paper()
+```
+
+# Patch model
+
+## Equations
+
+For patches $p = 1, \dots, n$, with $S_p, E_p, I_p, A_p, R_p$ the numbers of susceptible,
+exposed, symptomatic infectious, asymptomatic infectious and removed individuals,
+$N_p = S_p + E_p + I_p + A_p + R_p$ and $m_{pq}$ the rate of movement from patch $q$ to
+patch $p$:
+
+$$
+\begin{aligned}
+S_p' &= -\beta_p S_p \frac{I_p + A_p}{N_p} + \omega R_p + \sum_{q \ne p} (m_{pq} S_q - m_{qp} S_p),\\
+E_p' &= \beta_p S_p \frac{I_p + A_p}{N_p} - \lambda E_p + \sum_{q \ne p} (m_{pq} E_q - m_{qp} E_p),\\
+I_p' &= (1-k)\lambda E_p - \gamma I_p + \sum_{q \ne p} (m_{pq} I_q - m_{qp} I_p),\\
+A_p' &= k\lambda E_p - \gamma A_p + \sum_{q \ne p} (m_{pq} A_q - m_{qp} A_p),\\
+R_p' &= \gamma (I_p + A_p) - \omega R_p + \sum_{q \ne p} (m_{pq} R_q - m_{qp} R_p).
+\end{aligned}
+$$
+
+Births, natural deaths ($\mu$) and disease-induced deaths ($\alpha_p$) are neglected in the
+numerical work, as in the article; the function `R0_ngm` below keeps them.
+
+```{r parameters}
+par0 <- list(
+  latent_period     = 3,                      # 1 / lambda (days)
+  infectious_period = si_mean - 3,            # 1 / gamma: mean generation time = mean serial interval
+  k     = 0.3,                                # proportion of asymptomatic (unreported) infections
+  omega = 1 / 365,                            # rate of loss of immunity (per day)
+  seed  = 1                                   # initial exposed and symptomatic individuals per patch
+)
+par0$lambda <- 1 / par0$latent_period; par0$gamma <- 1 / par0$infectious_period
+round(unlist(par0), 4)
+```
+
+**Choices to validate.** The latent period (3 days), the asymptomatic proportion (0.3, the
+upper value used in the earlier Mayotte paper) and the duration of immunity (one year) are
+assumptions of this notebook. The infectious period is set so that the mean generation time
+of the model, $1/\lambda + 1/\gamma$, equals the mean serial interval. Only symptomatic
+infections are counted as confirmed cases.
+
+## Mobility
+
+Two one-parameter mobility structures are used, with $\pi_p = N_p / N$ the population shares.
+
+* **Symmetric**: $m_{pq} = m$ for all $p \ne q$, a common simplification.
+  Equal per-capita rates in both directions equalise the patch populations in the long run.
+* **Proportional**: $m_{pq} = m\,\pi_p$, i.e. an individual leaves its patch at rate
+  $m(1 - \pi_q)$ and chooses its destination in proportion to population. This structure keeps
+  the patch populations at their observed values, and is used for all simulations.
+
+```{r mobility}
+# generator L: (L x)_p = sum_q (m_pq x_q - m_qp x_p); M[p, q] = rate from q to p
+mobility <- function(m, pi, type = c("proportional", "symmetric")) {
+  type <- match.arg(type); n <- length(pi)
+  M <- if (type == "proportional") m * matrix(pi, n, n) else matrix(m, n, n)
+  diag(M) <- 0
+  M - diag(colSums(M), n)
+}
+# populations after two years under each structure, three patches, m = 0.01 per day
+L_sym <- mobility(0.01, P3$pi, "symmetric"); L_pro <- mobility(0.01, P3$pi, "proportional")
+expm_t <- function(L, t) { e <- eigen(L); Re(e$vectors %*% diag(exp(e$values * t)) %*% solve(e$vectors)) }
+pop_2y <- round(rbind(initial = P3$N, symmetric = drop(expm_t(L_sym, 730) %*% P3$N), proportional = drop(expm_t(L_pro, 730) %*% P3$N)))
+pop_2y
+```
+
+## Basic reproduction number
+
+Ordering the infected compartments as $(E, I, A)$, the next-generation matrix reduces to the
+$n \times n$ matrix
+
+$$K = D_\beta \bigl[(1-k)\,V_I^{-1} + k\,V_A^{-1}\bigr]\,\lambda\,V_E^{-1}, \qquad R_0 = \rho(K),$$
+
+with $D_\beta = \mathrm{diag}(\beta_p)$, $V_E = (\mu + \lambda) I - L$,
+$V_I = \mathrm{diag}(\gamma + \alpha_p + \mu) - L$ and $V_A = (\gamma + \mu) I - L$. For
+$\mu = \alpha_p = 0$ and proportional mobility, $R_0$ is the largest root of
+
+$$(1-a) \sum_p \frac{\pi_p r_p}{x - a r_p} = 1, \qquad r_p = \frac{\beta_p}{\gamma}, \qquad
+a = \frac{\gamma \lambda}{(\gamma + m)(\lambda + m)},$$
+
+and for two patches
+$R_0 = \tfrac12 \bigl\{ T + \sqrt{T^2 - 4 a r_1 r_2} \bigr\}$ with
+$T = a (r_1 + r_2) + (1-a)(\pi_1 r_1 + \pi_2 r_2)$.
+
+```{r r0-functions}
+R0_ngm <- function(beta, L, lambda, gamma, k, mu = 0, alpha = 0) {
+  n <- length(beta); Id <- diag(n)
+  VE <- (mu + lambda) * Id - L; VI <- diag(gamma + alpha + mu, n) - L; VA <- (gamma + mu) * Id - L
+  K <- diag(beta, n) %*% ((1 - k) * solve(VI) + k * solve(VA)) %*% (lambda * solve(VE))
+  max(Mod(eigen(K, only.values = TRUE)$values))
+}
+R0_full <- function(beta, L, lambda, gamma, k) {     # 3n x 3n matrices F and V, as a check
+  n <- length(beta); Id <- diag(n); Z <- matrix(0, n, n); B <- diag(beta, n)
+  Fm <- rbind(cbind(Z, B, B), matrix(0, 2 * n, 3 * n))
+  Vm <- rbind(cbind(lambda * Id - L, Z, Z), cbind(-(1 - k) * lambda * Id, gamma * Id - L, Z),
+              cbind(-k * lambda * Id, Z, gamma * Id - L))
+  max(Mod(eigen(Fm %*% solve(Vm), only.values = TRUE)$values))
+}
+R0_secular <- function(r, pi, m, lambda, gamma) {    # proportional mobility
+  a <- gamma * lambda / ((gamma + m) * (lambda + m))
+  if (a > 1 - 1e-12) return(max(r))
+  uniroot(function(x) (1 - a) * sum(pi * r / (x - a * r)) - 1,
+          c(a * max(r) * (1 + 1e-10) + 1e-12, max(r) + 1), tol = 1e-12)$root
+}
+R0_two <- function(r, pi, m, lambda, gamma) {
+  a <- gamma * lambda / ((gamma + m) * (lambda + m)); Tt <- a * sum(r) + (1 - a) * sum(pi * r)
+  (Tt + sqrt(Tt^2 - 4 * a * prod(r))) / 2
+}
+# numerical verification on 500 random parameter sets
+chk <- t(replicate(500, {
+  n <- sample(2:5, 1); beta <- runif(n, 0.05, 1.5); lam <- runif(1, 0.1, 1); gam <- runif(1, 0.1, 1)
+  pi <- prop.table(rexp(n)); m <- 10^runif(1, -3, 1.5); k <- runif(1); L <- mobility(m, pi)
+  r <- beta / gam; R <- R0_ngm(beta, L, lam, gam, k)
+  Rg <- R0_ngm(beta, mobility(m, pi, "symmetric"), lam, gam, k)
+  c(reduced_vs_full = abs(R - R0_full(beta, L, lam, gam, k)) / R,
+    secular = abs(R - R0_secular(r, pi, m, lam, gam)) / R,
+    two_patch = if (n == 2) abs(R - R0_two(r, pi, m, lam, gam)) / R else 0,
+    inside_bounds = (R >= min(r) - 1e-9 && R <= max(r) + 1e-9 && Rg >= min(r) - 1e-9 && Rg <= max(r) + 1e-9))
+}))
+c(max_rel_error = apply(chk[, 1:3], 2, max), all_inside_bounds = all(chk[, 4] == 1))
+```
+
+# Reconstruction of the epidemic state and of the transmission rates by patch
+
+## Method
+
+A first attempt, in which a constant $\beta_p$ per month was tuned so that the model matched
+each monthly count exactly, proved unstable: the fitted rates oscillated from one month to the
+next and no solution existed for some months. The state of the epidemic is therefore
+reconstructed directly from the case curves, without optimisation.
+
+1. The daily confirmed cases of each patch are smoothed (centred 7-day moving average applied
+   twice) into a curve $c_p(t)$.
+2. Confirmed cases are the new symptomatic infections, $c_p = (1-k)\lambda E_p$, which gives the
+   exposed compartment $E_p(t) = c_p(t) / ((1-k)\lambda)$.
+3. The equation of $E_p$ gives the number of new infections per day,
+   $\iota_p = E_p' + \lambda E_p - (L E)_p$.
+4. $I_p$, $A_p$, $R_p$ and $S_p$ are obtained by integrating their (linear) equations driven
+   by $E_p$ and $\iota_p$.
+5. The transmission rate follows from $\iota_p = \beta_p S_p (I_p + A_p) / N_p$. Its monthly
+   value is the ratio estimator
+   $\hat\beta_p = \int \iota_p \,dt \big/ \int S_p (I_p + A_p) / N_p \,dt$ over the month.
+
+```{r reconstruction-code}
+smooth_inc <- function(y) {
+  ma <- function(z) { n <- length(z); vapply(seq_len(n), function(i) mean(z[max(1, i - 3):min(n, i + 3)]), numeric(1)) }
+  ma(ma(y))
+}
+month_id   <- format(serie$Date, "%Y-%m"); months <- unique(month_id)
+month_len  <- as.numeric(table(month_id)[months])        # days of data in each month
+month_date <- as.Date(paste0(months, "-01"))
+
+reconstruct <- function(P, m = 0, type = "proportional", par = par0) {
+  n <- P$n; Tn <- nrow(P$Y); L <- mobility(m, P$pi, type); tt <- 0:(Tn - 1)
+  C <- apply(P$Y, 2, smooth_inc)                                   # smoothed daily confirmed cases
+  E <- C / ((1 - par$k) * par$lambda)                              # exposed
+  dE <- apply(E, 2, function(e) c(e[2] - e[1], (e[-(1:2)] - e[-((Tn - 1):Tn)]) / 2, e[Tn] - e[Tn - 1]))
+  inc <- dE + par$lambda * E - E %*% t(L)                          # new infections per day
+  fE <- lapply(seq_len(n), function(j) approxfun(tt, E[, j], rule = 2))
+  fi <- lapply(seq_len(n), function(j) approxfun(tt, inc[, j], rule = 2))
+  rhs_lin <- function(t, x, p) {
+    S <- x[1:n]; I <- x[n + 1:n]; R <- x[2 * n + 1:n]; A <- I * par$k / (1 - par$k)
+    Et <- vapply(fE, function(f) f(t), numeric(1)); it <- vapply(fi, function(f) f(t), numeric(1))
+    list(c(-it + par$omega * R + L %*% S,
+           (1 - par$k) * par$lambda * Et - par$gamma * I + L %*% I,
+           par$gamma * (I + A) - par$omega * R + L %*% R))
+  }
+  o <- ode(c(P$N - E[1, ], rep(0, 2 * n)), tt, rhs_lin, NULL, method = "lsoda", hmax = 1)
+  S <- o[, 1 + 1:n]; I <- o[, 1 + n + 1:n]; R <- o[, 1 + 2 * n + 1:n]; A <- I * par$k / (1 - par$k)
+  N <- S + E + I + A + R; force <- S * (I + A) / N
+  beta_month <- rowsum(inc, month_id)[months, , drop = FALSE] / rowsum(force, month_id)[months, , drop = FALSE]
+  nm <- function(M) { colnames(M) <- P$names; M }
+  list(C = nm(C), E = nm(E), inc = nm(inc), S = nm(S), I = nm(I), A = nm(A), R = nm(R), N = nm(N),
+       beta_month = nm(beta_month), beta_day = nm(inc / force), m = m, type = type, P = P, par = par)
+}
+```
+
+## Reconstructed state without mobility
+
+```{r reconstruction-baseline}
+rec3 <- reconstruct(P3); rec2 <- reconstruct(P2)
+# checks: smoothing keeps the totals, and the population of each patch is conserved
+rbind(observed_cases = colSums(P3$Y), smoothed_cases = round(colSums(rec3$C)),
+      max_relative_drift_of_N = signif(apply(abs(sweep(rec3$N, 2, P3$N, "/") - 1), 2, max), 2))
+state_end <- function(rec) { i <- nrow(rec$S); P <- rec$P
+  round(rbind(infected_per_10k = colSums(rec$inc) / P$N * 1e4,
+              reported_per_10k = colSums(P$Y) / P$N * 1e4,
+              susceptible_fraction = rec$S[i, ] / rec$N[i, ],
+              infectious_per_10k = (rec$I[i, ] + rec$A[i, ]) / P$N * 1e4), 3) }
+knitr::kable(state_end(rec3), caption = "Three-patch system: cumulative infections and confirmed cases per 10 000 inhabitants, and estimated state on 11 January 2022.")
+knitr::kable(state_end(rec2), caption = "Two-patch system: same quantities.")
+```
+
+```{r fig-state, fig.height=4.2, fig.cap="Reconstructed state of the three-patch system without mobility. Top: infectious individuals (symptomatic and asymptomatic) per 10 000 inhabitants. Bottom: susceptible fraction of each patch."}
+# Methods:
+# 1. Daily confirmed cases by patch are smoothed (centred 7-day moving average, applied twice).
+# 2. The exposed compartment is the smoothed case curve divided by (1 - k) * lambda.
+# 3. I, A, R and S are obtained by integrating the model equations driven by E (no mobility).
+# 4. Top panel: (I + A) per 10 000 inhabitants; bottom panel: S / N.
+st_long <- do.call(rbind, lapply(seq_len(P3$n), function(j) rbind(
+  data.frame(date = serie$Date, patch = P3$names[j], value = (rec3$I[, j] + rec3$A[, j]) / P3$N[j] * 1e4, panel = "Infectious individuals per 10 000 inhabitants"),
+  data.frame(date = serie$Date, patch = P3$names[j], value = rec3$S[, j] / rec3$N[, j], panel = "Susceptible fraction"))))
+st_long$panel <- factor(st_long$panel, levels = unique(st_long$panel)); st_long$patch <- factor(st_long$patch, levels = P3$names)
+ggplot(st_long, aes(date, value, colour = patch)) + geom_line(linewidth = 0.55) +
+  facet_wrap(~panel, ncol = 1, scales = "free_y") + scale_colour_manual(values = cols_patch) +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %y") + labs(x = NULL, y = NULL) + theme_paper()
+```
+
+## Monthly transmission rates
+
+```{r beta-baseline}
+bt <- function(rec) round(rec$beta_month / par0$gamma, 2)
+beta_tab <- data.frame(month = months, bt(rec3), bt(rec2), check.names = FALSE)
+names(beta_tab) <- c("Month", P3$names, paste0(P2$names, " (2 patches)"))
+knitr::kable(beta_tab, row.names = FALSE,
+             caption = "Monthly transmission potential beta_p / gamma without mobility: three-patch system (first three columns) and two-patch system (last two).")
+write.csv(round(rec3$beta_month, 4), "outputs_spatial/beta_monthly_3patches_m0.csv")
+write.csv(round(rec2$beta_month, 4), "outputs_spatial/beta_monthly_2patches_m0.csv")
+```
+
+March 2020 (9 to 31 March) is dominated by imported cases, which the model attributes to
+local transmission; it should not be interpreted. The renewal equation gives an independent
+estimate: over a month, $\sum_t I_t / \sum_t \Lambda_t$ is the analogue of the ratio estimator
+above and should be close to $\hat\beta_p / \gamma \times S_p / N_p$.
+
+```{r beta-vs-renewal}
+renewal_month <- function(P) sapply(seq_len(P$n), function(j) {
+  inc <- P$Y[, j]; K <- length(w) - 1
+  Lam <- vapply(seq_along(inc), function(t) if (t == 1) 0 else { k <- 1:min(K, t - 1); sum(w[k + 1] * inc[t - k]) }, numeric(1))
+  tapply(inc, month_id, sum)[months] / tapply(Lam, month_id, sum)[months] })
+ren3 <- renewal_month(P3); dimnames(ren3) <- list(months, P3$names)
+Sfrac3 <- rowsum(rec3$S / rec3$N, month_id)[months, ] / month_len
+Re3 <- rec3$beta_month / par0$gamma * Sfrac3                           # effective reproduction number of the model
+keep <- months != "2020-03"
+agree <- c(patch_months = sum(keep) * P3$n, correlation = cor(as.vector(ren3[keep, ]), as.vector(Re3[keep, ])),
+           median_ratio_model_over_renewal = median(Re3[keep, ] / ren3[keep, ]),
+           max_abs_difference = max(abs(Re3[keep, ] - ren3[keep, ])))
+round(agree, 3)
+```
+
+```{r fig-beta, fig.height=4.4, fig.cap="Monthly transmission potential beta_p / gamma of each patch without mobility (lines), for the three-patch and two-patch systems. Points: monthly reproduction number from the renewal equation divided by the susceptible fraction (three-patch system). March 2020 is omitted. The dashed line marks the threshold 1."}
+# Methods:
+# 1. beta_p is the monthly ratio of reconstructed new infections to S_p (I_p + A_p) / N_p
+#    (no mobility); it is divided by gamma.
+# 2. Points: sum of cases over sum of infection pressure (renewal equation, Gamma-mixture serial
+#    interval) for the month, divided by the model susceptible fraction.
+# 3. March 2020 (imported cases) is left out.
+r_long <- function(rec, label) do.call(rbind, lapply(seq_len(rec$P$n), function(j)
+  data.frame(date = month_date, patch = rec$P$names[j], value = rec$beta_month[, j] / par0$gamma, system = label)))
+rb <- rbind(r_long(rec3, "Three patches"), r_long(rec2, "Two patches")); rb <- rb[rb$date > as.Date("2020-03-01"), ]
+# repeat the last month so that the final step is drawn
+last <- rb[rb$date == max(rb$date), ]; last$date <- as.Date("2022-01-12"); rb <- rbind(rb, last)
+cm <- data.frame(date = rep(month_date, P3$n) + 14, patch = rep(P3$names, each = length(months)),
+                 value = as.vector(ren3 / Sfrac3), system = "Three patches")
+cm <- cm[cm$date > as.Date("2020-04-01"), ]
+rb$system <- factor(rb$system, levels = c("Three patches", "Two patches")); cm$system <- factor(cm$system, levels = levels(rb$system))
+rb$patch <- factor(rb$patch, levels = names(cols_patch)); cm$patch <- factor(cm$patch, levels = names(cols_patch))
+ggplot(rb, aes(date, value, colour = patch)) +
+  geom_hline(yintercept = 1, linetype = 2, colour = okabe[["grey"]], linewidth = 0.4) +
+  geom_step(linewidth = 0.55) + geom_point(data = cm, size = 0.9, alpha = 0.8) +
+  facet_wrap(~system, ncol = 1) + scale_colour_manual(values = cols_patch, drop = TRUE) +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %y") + coord_cartesian(ylim = c(0, NA)) +
+  labs(x = NULL, y = expression(beta[p] / gamma)) + theme_paper()
+```
+
+## Forward check
+
+Integrating the model forward from the reconstructed state, with the reconstructed daily
+transmission rates, must give back the case counts. The check is made over the two periods
+used later for the stochastic simulations.
+
+```{r forward-check}
+forward <- function(rec, from, to, sub = 20) {          # RK4 with `sub` steps per day
+  n <- rec$P$n; par <- rec$par; L <- mobility(rec$m, rec$P$pi, rec$type)
+  i0 <- which(serie$Date == as.Date(from)); i1 <- which(serie$Date == as.Date(to))
+  b <- rec$beta_day; b[!is.finite(b) | b < 0] <- 0
+  x <- c(rec$S[i0, ], rec$E[i0, ], rec$I[i0, ], rec$A[i0, ], rec$R[i0, ], rep(0, n))
+  f <- function(x, beta) { S <- x[1:n]; E <- x[n + 1:n]; I <- x[2 * n + 1:n]; A <- x[3 * n + 1:n]; R <- x[4 * n + 1:n]
+    inf <- beta * S * (I + A) / (S + E + I + A + R)
+    c(-inf + par$omega * R + L %*% S, inf - par$lambda * E + L %*% E, (1 - par$k) * par$lambda * E - par$gamma * I + L %*% I,
+      par$k * par$lambda * E - par$gamma * A + L %*% A, par$gamma * (I + A) - par$omega * R + L %*% R, (1 - par$k) * par$lambda * E) }
+  h <- 1 / sub
+  for (d in i0:i1) for (s in seq_len(sub)) {
+    fr <- (s - 0.5) / sub; beta <- if (d < nrow(b)) (1 - fr) * b[d, ] + fr * b[d + 1, ] else b[d, ]
+    k1 <- f(x, beta); k2 <- f(x + h / 2 * k1, beta); k3 <- f(x + h / 2 * k2, beta); k4 <- f(x + h * k3, beta)
+    x <- x + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4) }
+  x[5 * n + 1:n]
+}
+periods <- list("Second wave" = c("2020-12-01", "2021-04-30"), "Third wave" = c("2021-11-01", "2022-01-11"))
+fwd_tab <- do.call(rbind, lapply(names(periods), function(nm) { pr <- periods[[nm]]
+  i <- serie$Date >= as.Date(pr[1]) & serie$Date <= as.Date(pr[2]); sim <- forward(rec3, pr[1], pr[2])
+  data.frame(period = nm, patch = P3$names, observed = colSums(P3$Y[i, ]), forward = round(sim),
+             error_pct = round(100 * (sim / colSums(P3$Y[i, ]) - 1), 1)) }))
+knitr::kable(fwd_tab, row.names = FALSE, caption = "Confirmed cases by patch: observed, and forward integration of the model with the reconstructed daily transmission rates (no mobility).")
+```
+
+## Sensitivity to the assumed parameters
+
+The asymptomatic proportion $k$ scales $E$, $I + A$ and the new infections by the same
+factor, so that it affects $\hat\beta_p$ only through the depletion of susceptibles.
+
+```{r reconstruction-sensitivity}
+alt <- list("k = 0.2" = modifyList(par0, list(k = 0.2)),
+            "k = 0.5" = modifyList(par0, list(k = 0.5)),
+            "no loss of immunity" = modifyList(par0, list(omega = 0)),
+            "immunity 6 months" = modifyList(par0, list(omega = 1 / 180)),
+            "latent period 2 days" = modifyList(par0, list(latent_period = 2, lambda = 1 / 2,
+                                           infectious_period = si_mean - 2, gamma = 1 / (si_mean - 2))),
+            "latent period 4 days" = modifyList(par0, list(latent_period = 4, lambda = 1 / 4,
+                                           infectious_period = si_mean - 4, gamma = 1 / (si_mean - 4))))
+sens_par <- t(sapply(alt, function(p) { r <- reconstruct(P3, par = p)
+  rel <- ((r$beta_month / p$gamma) / (rec3$beta_month / par0$gamma) - 1)[-1, ]
+  c(median_change_pct = 100 * median(rel), max_abs_change_pct = 100 * max(abs(rel))) }))
+knitr::kable(round(sens_par, 1), caption = "Change of beta_p / gamma (three patches, April 2020 to January 2022) when one assumption is modified.")
+```
+
+# Sensitivity to mobility
+
+## Basic reproduction number as a function of the mobility rate
+
+For fixed local transmission rates, $R_0$ decreases from $\max_p \beta_p/\gamma$ (isolated
+patches) to the weighted mean $\sum_p \pi_p \beta_p / \gamma$ (fast mobility), with uniform
+weights for the symmetric structure. The local rates are those estimated without mobility for
+the month of fastest transmission of each wave.
+
+```{r r0-mobility}
+sel <- c("2020-04", "2021-01", "2021-12"); m_grid <- 10^seq(-4, 1, length.out = 61)
+sel_lab <- c("2020-04" = "April 2020", "2021-01" = "January 2021", "2021-12" = "December 2021")
+r0_curve <- function(rec, label) do.call(rbind, lapply(sel, function(mo) do.call(rbind, lapply(c("proportional", "symmetric"), function(ty)
+  data.frame(m = m_grid, month = mo, structure = ty, system = label,
+             R0 = sapply(m_grid, function(m) R0_ngm(rec$beta_month[mo, ], mobility(m, rec$P$pi, ty), par0$lambda, par0$gamma, par0$k)))))))
+curves <- rbind(r0_curve(rec3, "Three patches"), r0_curve(rec2, "Two patches"))
+lim_tab <- do.call(rbind, lapply(list(rec3, rec2), function(rec) do.call(rbind, lapply(sel, function(mo) {
+  r <- rec$beta_month[mo, ] / par0$gamma
+  at <- function(m, ty) R0_ngm(rec$beta_month[mo, ], mobility(m, rec$P$pi, ty), par0$lambda, par0$gamma, par0$k)
+  data.frame(system = paste(rec$P$n, "patches"), month = sel_lab[[mo]], local = paste(sprintf("%.2f", r), collapse = " / "),
+             `m = 0` = max(r), `prop., m = 0.01` = at(0.01, "proportional"), `prop., m = 0.1` = at(0.1, "proportional"),
+             `prop., m = inf` = sum(rec$P$pi * r), `sym., m = 0.1` = at(0.1, "symmetric"), `sym., m = inf` = mean(r), check.names = FALSE) }))))
+lim_tab[, -(1:3)] <- round(lim_tab[, -(1:3)], 2)
+knitr::kable(lim_tab, row.names = FALSE, caption = "Basic reproduction number for fixed local values beta_p / gamma (column 'local', in the order of the patches) and increasing mobility rate m (per day).")
+```
+
+```{r fig-r0-mobility, fig.height=3.4, fig.cap="Basic reproduction number as a function of the mobility rate m, for the local transmission rates estimated in April 2020, January 2021 and December 2021. Solid lines: proportional mobility; dashed lines: symmetric mobility. Each curve starts at the largest local value and tends to the weighted mean of the local values."}
+# Methods:
+# 1. Local transmission rates beta_p are the monthly estimates without mobility for the month shown.
+# 2. R0 is the spectral radius of the next-generation matrix of the SEIARS patch model.
+# 3. Mobility: proportional (m_pq = m * pi_p) or symmetric (m_pq = m); m on a log scale.
+curves$month_lab <- factor(sel_lab[curves$month], levels = sel_lab)
+curves$system <- factor(curves$system, levels = c("Three patches", "Two patches"))
+ggplot(curves, aes(m, R0, colour = month_lab, linetype = structure)) +
+  geom_line(linewidth = 0.6) + facet_wrap(~system) +
+  scale_x_log10(breaks = 10^(-4:1), labels = c("0.0001", "0.001", "0.01", "0.1", "1", "10")) +
+  scale_colour_manual(values = unname(okabe[c("sky", "orange", "vermillion")])) +
+  scale_linetype_manual(values = c(proportional = 1, symmetric = 2)) +
+  labs(x = "Mobility rate m (per day)", y = expression(R[0])) + theme_paper()
+```
+
+## Transmission rates estimated under different mobility assumptions
+
+The reconstruction is repeated with proportional mobility at several rates. Mobility exports
+exposed individuals from the patches where incidence is high to the others; when the assumed
+rate is too large, the imported infections alone exceed what is observed in a low-incidence
+patch and the implied local transmission becomes negative. The data thus bound the mobility
+rate from above.
+
+```{r reconstruction-mobility}
+m_values <- c(0, 0.005, 0.02, 0.1)
+recs3 <- lapply(m_values, function(m) reconstruct(P3, m = m)); recs2 <- lapply(m_values, function(m) reconstruct(P2, m = m))
+r0_month <- function(rec) sapply(months, function(mo) { b <- pmax(rec$beta_month[mo, ], 0)
+  R0_ngm(b, mobility(rec$m, rec$P$pi), par0$lambda, par0$gamma, par0$k) })
+mob_tab <- function(recs, mo) do.call(rbind, lapply(recs, function(r)
+  data.frame(m = r$m, t(round(r$beta_month[mo, ] / par0$gamma, 2)), R0 = round(r0_month(r)[[mo]], 2), check.names = FALSE)))
+knitr::kable(do.call(rbind, lapply(sel, function(mo) cbind(month = sel_lab[[mo]], mob_tab(recs3, mo)))), row.names = FALSE,
+             caption = "Three patches: beta_p / gamma and resulting R0 for several mobility rates m (proportional mobility).")
+knitr::kable(do.call(rbind, lapply(sel, function(mo) cbind(month = sel_lab[[mo]], mob_tab(recs2, mo)))), row.names = FALSE,
+             caption = "Two patches: beta_p / gamma and resulting R0 for several mobility rates m (proportional mobility).")
+# how much does the global R0 move with m, compared with the local values? (April 2020 onwards)
+R0m <- sapply(recs3, r0_month)[-1, ]; colnames(R0m) <- paste0("m=", m_values)
+rel_range <- function(M) apply(M, 1, function(x) diff(range(x)) / mean(x))
+ident <- c(R0 = median(rel_range(R0m)),
+           sapply(seq_len(P3$n), function(j) median(rel_range(sapply(recs3, function(r) r$beta_month[-1, j])))))
+names(ident) <- c("R0", P3$names); round(ident, 3)
+write.csv(round(R0m, 3), "outputs_spatial/R0_monthly_3patches_by_mobility.csv")
+# largest mobility rate compatible with the data: no patch-month with negative implied transmission
+m_scan <- 10^seq(-3, 0, length.out = 31)
+neg_share <- function(P) sapply(m_scan, function(m) mean(reconstruct(P, m = m)$beta_month[-1, ] < 0))
+neg3 <- neg_share(P3); neg2 <- neg_share(P2)
+m_max <- c(three_patches = max(m_scan[neg3 == 0]), two_patches = max(m_scan[neg2 == 0])); signif(m_max, 2)
+```
+
+```{r fig-mobility, fig.height=3.6, fig.cap="Three-patch system: monthly beta_p / gamma estimated for four values of the mobility rate m (proportional mobility). March 2020 is omitted."}
+# Methods:
+# 1. For each mobility rate m, the state is reconstructed and beta_p estimated month by month.
+# 2. Proportional mobility (m_pq = m * pi_p); other parameters as in the baseline.
+# 3. March 2020 (imported cases) is left out; negative estimates are shown as they are.
+fm <- do.call(rbind, lapply(recs3, function(r) do.call(rbind, lapply(seq_len(P3$n), function(j)
+  data.frame(date = c(month_date, as.Date("2022-01-12")), patch = P3$names[j],
+             value = c(r$beta_month[, j], r$beta_month[nrow(r$beta_month), j]) / par0$gamma, m = paste0("m = ", r$m))))))
+fm <- fm[fm$date > as.Date("2020-03-01"), ]; fm$patch <- factor(fm$patch, levels = P3$names)
+fm$m <- factor(fm$m, levels = paste0("m = ", m_values))
+ggplot(fm, aes(date, value, colour = m)) +
+  geom_hline(yintercept = 0, colour = okabe[["grey"]], linewidth = 0.4) +
+  geom_hline(yintercept = 1, linetype = 2, colour = okabe[["grey"]], linewidth = 0.4) +
+  geom_step(linewidth = 0.5) + facet_wrap(~patch, ncol = 3) +
+  scale_colour_manual(values = unname(okabe[c("black", "sky", "orange", "vermillion")])) +
+  scale_x_date(breaks = as.Date(c("2020-07-01", "2021-01-01", "2021-07-01", "2022-01-01")), date_labels = "%b %y") +
+  labs(x = NULL, y = expression(beta[p] / gamma)) + theme_paper() + theme(plot.margin = margin(6, 14, 4, 4))
+```
+
+# Stochastic version of the model
+
+The Markov-chain version of the patch model counts infections, progressions, removals, losses
+of immunity and movements with independent Poisson processes whose rates are the terms of the
+differential equations. It is simulated by binomial tau-leaping (step 0.1 day) over the
+second wave (1 December 2020 to 30 April 2021) and the third wave (1 November 2021 to
+11 January 2022), for the three-patch system with proportional mobility $m = 0.02$ per day.
+Each simulation starts from the reconstructed state, rounded to integers, and uses the
+reconstructed daily transmission rates.
+
+```{r stochastic}
+sim_markov <- function(rec, from, to, n_runs = 300, dt = 0.1) {
+  P <- rec$P; n <- P$n; par <- rec$par; pi <- P$pi; m <- rec$m
+  # Infectious individuals present at the start of a step are counted for the whole step, so the
+  # infection hazard is integrated with their exponential removal: this keeps the expected
+  # number of infections per infectious individual equal to beta / gamma for any step.
+  dt_inf <- (1 - exp(-par$gamma * dt)) / par$gamma
+  i0 <- which(serie$Date == as.Date(from)); i1 <- which(serie$Date == as.Date(to)); days <- i0:i1
+  init <- function(M) matrix(rep(round(M[i0, ]), each = n_runs), n_runs, n)
+  S <- init(rec$S); E <- init(rec$E); I <- init(rec$I); A <- init(rec$A); R <- init(rec$R)
+  beta_day <- rec$beta_day; beta_day[!is.finite(beta_day) | beta_day < 0] <- 0
+  rb <- function(X, p) matrix(rbinom(length(X), X, p), nrow(X))
+  move <- function(X) {                                   # proportional mobility
+    if (m == 0) return(X)
+    out <- rb(X, rep(1 - exp(-m * (1 - pi) * dt), each = n_runs)); X <- X - out
+    for (q in seq_len(n)) { left <- out[, q]; dest <- setdiff(seq_len(n), q); rem <- 1 - pi[q]
+      for (p in dest) { go <- if (p == dest[length(dest)]) left else rbinom(n_runs, left, pi[p] / rem)
+        X[, p] <- X[, p] + go; left <- left - go; rem <- rem - pi[p] } }
+    X
+  }
+  cases <- array(0, c(length(days), n, n_runs))
+  for (d in seq_along(days)) {
+    beta <- rep(beta_day[days[d], ], each = n_runs)
+    for (s in seq_len(round(1 / dt))) {
+      N <- S + E + I + A + R
+      inf <- rb(S, 1 - exp(-beta * (I + A) / N * dt_inf)); prog <- rb(E, 1 - exp(-par$lambda * dt))
+      asym <- rb(prog, par$k); recI <- rb(I, 1 - exp(-par$gamma * dt)); recA <- rb(A, 1 - exp(-par$gamma * dt))
+      lost <- rb(R, 1 - exp(-par$omega * dt))
+      S <- S - inf + lost; E <- E + inf - prog; I <- I + prog - asym - recI; A <- A + asym - recA; R <- R + recI + recA - lost
+      cases[d, , ] <- cases[d, , ] + t(prog - asym)
+      S <- move(S); E <- move(E); I <- move(I); A <- move(A); R <- move(R)
+    }
+  }
+  list(cases = cases, dates = serie$Date[days], observed = P$Y[days, , drop = FALSE])
+}
+rec_st <- recs3[[which(m_values == 0.02)]]
+waves_st <- list("Second wave" = c("2020-12-01", "2021-04-30"), "Third wave" = c("2021-11-01", "2022-01-11"))
+sims <- lapply(waves_st, function(wv) sim_markov(rec_st, wv[1], wv[2]))
+st_sum <- do.call(rbind, lapply(names(sims), function(nm) { s <- sims[[nm]]
+  tot <- apply(s$cases, c(2, 3), sum)                                  # patches x runs
+  data.frame(wave = nm, patch = P3$names, observed = colSums(s$observed), median = apply(tot, 1, median),
+             q2.5 = apply(tot, 1, quantile, 0.025), q97.5 = apply(tot, 1, quantile, 0.975)) }))
+st_sum$inside <- st_sum$observed >= st_sum$q2.5 & st_sum$observed <= st_sum$q97.5
+knitr::kable(st_sum, row.names = FALSE, digits = 0,
+             caption = "Confirmed cases over each wave: observed, and median and 95% range of 300 simulations of the Markov-chain model.")
+```
+
+```{r fig-stochastic, fig.height=4.2, fig.cap="Markov-chain version of the three-patch model (proportional mobility, m = 0.02 per day): weekly symptomatic cases by patch, median and 95% range over 300 simulations (band), and observed weekly confirmed cases (points), for the second and third waves."}
+# Methods:
+# 1. The Markov-chain patch model is simulated 300 times by binomial tau-leaping (step 0.1 day).
+# 2. Initial state: reconstructed state at the start of each wave, rounded to integers.
+# 3. Transmission rates: reconstructed daily beta_p (negative or undefined values set to 0).
+# 4. Band: pointwise 2.5%-97.5% range of weekly symptomatic cases; line: median; points: data.
+#    Incomplete weeks at either end of a wave are left out.
+sb <- do.call(rbind, lapply(names(sims), function(nm) { s <- sims[[nm]]; wkk <- as.Date(cut(s$dates, "week"))
+  full <- names(which(table(wkk) == 7))
+  do.call(rbind, lapply(seq_len(P3$n), function(p) {
+    W <- rowsum(s$cases[, p, ], as.character(wkk))[full, , drop = FALSE]
+    data.frame(date = as.Date(full), wave = nm, patch = P3$names[p], lo = apply(W, 1, quantile, 0.025), med = apply(W, 1, median),
+               hi = apply(W, 1, quantile, 0.975), obs = as.numeric(tapply(s$observed[, p], as.character(wkk), sum)[full])) })) }))
+sb$patch <- factor(sb$patch, levels = P3$names); sb$wave <- factor(sb$wave, levels = names(sims))
+cover <- mean(sb$obs >= sb$lo & sb$obs <= sb$hi)
+ggplot(sb, aes(date)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi, fill = patch), alpha = 0.25) + geom_line(aes(y = med, colour = patch), linewidth = 0.5) +
+  geom_point(aes(y = obs), size = 0.7) + facet_grid(patch ~ wave, scales = "free") +
+  scale_y_continuous(labels = kfmt) +
+  scale_colour_manual(values = cols_patch, guide = "none") + scale_fill_manual(values = cols_patch, guide = "none") +
+  scale_x_date(date_labels = "%d %b %y") + labs(x = NULL, y = "Weekly cases") + theme_paper() +
+  theme(strip.text.y = element_text(size = 7, angle = 270))
+```
+
+```{r stochastic-coverage}
+c(weeks_by_patch = nrow(sb), share_of_observed_weeks_inside_95pct_band = round(cover, 2))
+```
+
+# The first wave, March to July 2020
+
+The commune series makes it possible to look closely at the first wave: monthly confirmed
+cases of the whole island, week of the peak, and local reproduction numbers of the three
+patches.
+
+```{r retrospect}
+first_months <- months[1:6]
+retro <- data.frame(month = first_months,
+                    island_cases = as.numeric(tapply(serie$Nouveaux_cas, month_id, sum)[first_months]),
+                    round(rec3$beta_month[first_months, ] / par0$gamma, 2), check.names = FALSE)
+knitr::kable(retro, row.names = FALSE,
+             caption = "First wave: monthly confirmed cases in Mayotte (all cases of the series) and local reproduction numbers beta_i / gamma of the three patches (no mobility).")
+wk_island <- tapply(serie$Nouveaux_cas, week, sum)
+wk1 <- wk_island[as.Date(names(wk_island)) < as.Date("2020-08-01")]
+first_wave <- c(peak_week_starting = names(wk1)[which.max(wk1)], cases_in_peak_week = max(wk1),
+                cases_to_31_July_2020 = sum(serie$Nouveaux_cas[serie$Date <= as.Date("2020-07-31")]))
+first_wave
+```
+
+# Markov-chain patch model: limit theorems and maximum likelihood
+
+This section deals with the continuous-time Markov chain of the article, which is the
+stochastic version of the SEIARS patch model. With $n$ patches and a total population $N$, the
+state is the vector of the numbers $(S_i, E_i, I_i, A_i, R_i)_{i = 1, \dots, n}$ and the
+transitions are, in patch $i$: infection at rate $\beta_i S_i (I_i + A_i) / N_i$, symptomatic
+onset at rate $(1 - \kappa)\lambda E_i$, asymptomatic onset at rate $\kappa\lambda E_i$,
+removals at rates $\gamma I_i$ and $\gamma A_i$, loss of immunity at rate $\omega R_i$, and the
+movement of an individual of any compartment $X$ from patch $j$ to patch $i$ at rate
+$m_{ij} X_j$. With $Z^N$ the vector of the $5n$ proportions (numbers divided by $N$):
+
+- **law of large numbers:** $\sup_{t \le T} |Z^N_t - z(t)| \to 0$, where $z$ solves the
+  deterministic patch model $z' = b(z)$ written for the proportions;
+- **central limit theorem:** $V^N_t = \sqrt N\,(Z^N_t - z(t))$ converges to a centred Gaussian
+  process whose covariance matrix $\Sigma(t)$ solves
+  $\Sigma' = A\Sigma + \Sigma A^\top + \sum_j \beta_j(z)\,h_j h_j^\top$, $\Sigma(0) = 0$, with
+  $A = \nabla b(z(t))$, $h_j$ the jump of transition $j$ and $\beta_j$ its rate;
+- **maximum likelihood:** when the chain is observed completely, the estimator of each rate is
+  the number of transitions of its type divided by the corresponding exposure.
+
+## Parameters of the simulations
+
+The three patches have the population shares of Mamoudzou, Koungou and the other communes.
+The latent and infectious periods, the asymptomatic proportion and the duration of immunity
+are those of `par0`; mobility is proportional with $m = 0.02$ per day. The transmission rates
+are the estimates of January 2021 (growth of the second wave) obtained with this mobility
+rate. In every patch, 1% of the population is infected at time 0.
+
+```{r chain-parameters}
+m_chain <- 0.02; month_chain <- "2021-01"
+rec_chain <- recs3[[which(m_values == m_chain)]]
+pars_chain <- list(
+  n = P3$n, names = P3$names, pi = unname(P3$pi),
+  beta = unname(rec_chain$beta_month[month_chain, ]),   # transmission rates (per day)
+  lambda = par0$lambda, gamma = par0$gamma, k = par0$k, omega = par0$omega, m = m_chain,
+  seed = c(E = 0.005, I = 0.0035, A = 0.0015)           # initial shares of each patch population
+)
+T_chain <- 200            # horizon (days)
+dt_chain <- 0.02          # step for the epidemic transitions (days)
+mob_every <- 5            # movements are drawn every `mob_every` steps (0.1 day)
+R0_chain <- with(pars_chain, R0_ngm(beta, mobility(m, pi), lambda, gamma, k))
+round(c(beta = pars_chain$beta, local_R = pars_chain$beta / pars_chain$gamma, R0 = R0_chain), 4)
+```
+
+## Transitions, deterministic limit and covariance of the fluctuations
+
+The state is stored as $(S_1, \dots, S_n, E_1, \dots, E_n, I_1, \dots, A_1, \dots, R_1, \dots, R_n)$.
+
+```{r chain-limit}
+# Transitions of the chain: 6 n local ones, ordered by type and then by patch, and
+# 5 n (n - 1) movements. H has one row per transition (its jump) and one column per coordinate.
+chain_structure <- function(ps) {
+  n <- ps$n; d <- 5 * n; idx <- function(comp, i) (comp - 1) * n + i
+  loc <- expand.grid(i = 1:n, type = 1:6)
+  from <- c(1, 2, 2, 3, 4, 5)[loc$type]; to <- c(2, 3, 4, 5, 5, 1)[loc$type]   # S>E, E>I, E>A, I>R, A>R, R>S
+  mig <- expand.grid(i = 1:n, j = 1:n, comp = 1:5); mig <- mig[mig$i != mig$j, ]
+  tr <- data.frame(type = c(c("inf", "sym", "asy", "rI", "rA", "los")[loc$type], rep("mig", nrow(mig))),
+                   from = c(idx(from, loc$i), idx(mig$comp, mig$j)), to = c(idx(to, loc$i), idx(mig$comp, mig$i)),
+                   rate = c(rep(NA, nrow(loc)), ps$m * ps$pi[mig$i]))            # m_ij = m pi_i
+  H <- matrix(0, nrow(tr), d)
+  H[cbind(seq_len(nrow(tr)), tr$from)] <- -1; H[cbind(seq_len(nrow(tr)), tr$to)] <- 1
+  list(n = n, d = d, tr = tr, H = H, mig = which(tr$type == "mig"))
+}
+st_chain <- chain_structure(pars_chain)
+# rates of all the transitions; the same function serves for proportions and for numbers
+rates_chain <- function(z, ps, st = st_chain) {
+  Z <- matrix(z, ps$n, 5); nu <- rowSums(Z)
+  c(ps$beta * Z[, 1] * (Z[, 3] + Z[, 4]) / nu, (1 - ps$k) * ps$lambda * Z[, 2], ps$k * ps$lambda * Z[, 2],
+    ps$gamma * Z[, 3], ps$gamma * Z[, 4], ps$omega * Z[, 5], st$tr$rate[st$mig] * z[st$tr$from[st$mig]])
+}
+# derivative of the rates with respect to the state (one row per transition)
+drates_chain <- function(z, ps, st = st_chain) {
+  n <- ps$n; Z <- matrix(z, n, 5); nu <- rowSums(Z); ia <- Z[, 3] + Z[, 4]
+  D <- matrix(0, nrow(st$tr), st$d); ix <- function(comp, i) (comp - 1) * n + i
+  for (i in 1:n) {
+    D[i, ix(1:5, i)] <- -ps$beta[i] * Z[i, 1] * ia[i] / nu[i]^2
+    D[i, ix(1, i)] <- D[i, ix(1, i)] + ps$beta[i] * ia[i] / nu[i]
+    D[i, ix(3:4, i)] <- D[i, ix(3:4, i)] + ps$beta[i] * Z[i, 1] / nu[i]
+    D[n + i, ix(2, i)] <- (1 - ps$k) * ps$lambda; D[2 * n + i, ix(2, i)] <- ps$k * ps$lambda
+    D[3 * n + i, ix(3, i)] <- ps$gamma; D[4 * n + i, ix(4, i)] <- ps$gamma; D[5 * n + i, ix(5, i)] <- ps$omega
+  }
+  D[cbind(st$mig, st$tr$from[st$mig])] <- st$tr$rate[st$mig]
+  D
+}
+# z' = b(z), alone or together with Sigma' = A Sigma + Sigma A' + sum_j beta_j h_j h_j'
+rhs_chain <- function(t, y, ps) list(as.vector(crossprod(st_chain$H, rates_chain(y, ps))))
+rhs_chain_cov <- function(t, y, ps) {
+  d <- st_chain$d; z <- y[1:d]; Sg <- matrix(y[-(1:d)], d, d); r <- rates_chain(z, ps)
+  A <- crossprod(st_chain$H, drates_chain(z, ps))
+  list(c(as.vector(crossprod(st_chain$H, r)), as.vector(A %*% Sg + Sg %*% t(A) + crossprod(st_chain$H, r * st_chain$H))))
+}
+# initial proportions (of the total population): matrix patches x compartments
+x0_chain <- with(pars_chain, cbind(S = pi * (1 - sum(seed)), E = pi * seed[["E"]], I = pi * seed[["I"]],
+                                   A = pi * seed[["A"]], R = 0))
+days_chain <- 0:T_chain
+ref_chain <- ode(c(as.vector(x0_chain), rep(0, st_chain$d^2)), days_chain, rhs_chain_cov, pars_chain,
+                 method = "lsoda", rtol = 1e-9, atol = 1e-12)
+z_ref <- ref_chain[, 1 + 1:st_chain$d]
+Sigma_at <- function(day) matrix(ref_chain[day + 1, -(1:(1 + st_chain$d))], st_chain$d, st_chain$d)
+# linear functionals: infectious proportion (I + A) of each patch and of the island
+n_p <- pars_chain$n
+U_inf <- sapply(1:n_p, function(i) { u <- numeric(st_chain$d); u[c(2 * n_p + i, 3 * n_p + i)] <- 1; u })
+U_inf <- cbind(U_inf, rowSums(U_inf)); colnames(U_inf) <- c(pars_chain$names, "Mayotte")
+inf_ref <- z_ref %*% U_inf                                     # infectious proportions of the limit
+t_peak <- days_chain[which.max(inf_ref[, "Mayotte"])]
+t_keep <- c(round(t_peak / 2), t_peak, 2 * t_peak)
+sd_limit <- sapply(t_keep, function(day) sqrt(diag(t(U_inf) %*% Sigma_at(day) %*% U_inf)))   # functionals x dates
+dimnames(sd_limit) <- list(colnames(U_inf), paste0("day_", t_keep))
+attack <- 1 - sum(z_ref[T_chain + 1, 1:n_p]) / sum(z_ref[1, 1:n_p])
+round(c(peak_day = t_peak, infectious_at_peak = max(inf_ref[, "Mayotte"]), susceptible_infected_by_day_T = attack), 4)
+round(sd_limit, 4)
+```
+
+## Simulation of the Markov chain
+
+The chain is simulated for several total population sizes, the largest being the population
+of Mayotte, with a Poisson scheme: during a step, the number of transitions of each type is
+drawn from a Poisson distribution whose mean is the rate at the start of the step multiplied
+by the step, and cannot exceed the number of individuals available. The step is
+`r dt_chain` day for the epidemic transitions and `r dt_chain * mob_every` day for the
+movements. The initial numbers are the initial proportions multiplied by $N$ and rounded;
+each population size is compared with the deterministic solution started from the same
+rounded proportions.
+
+```{r chain-simulation}
+chain_x0 <- function(N, ps = pars_chain) {                 # integer initial state, patches x compartments
+  Ni <- round(N * ps$pi); Ni[ps$n] <- N - sum(Ni[-ps$n])
+  x <- cbind(S = 0, E = round(Ni * ps$seed[["E"]]), I = round(Ni * ps$seed[["I"]]), A = round(Ni * ps$seed[["A"]]), R = 0)
+  x[, "S"] <- Ni - rowSums(x); x
+}
+sim_chain <- function(N, n_runs, ps = pars_chain, dt = dt_chain) {
+  n <- ps$n; nst <- round(T_chain / dt); per_day <- round(1 / dt); x0 <- chain_x0(N, ps)
+  zr <- ode(as.vector(x0) / N, seq(0, T_chain, by = dt), rhs_chain, ps, method = "lsoda", rtol = 1e-9, atol = 1e-12)[, -1]
+  full <- function(v) matrix(rep(v, each = n_runs), n_runs, n)
+  S <- full(x0[, "S"]); E <- full(x0[, "E"]); I <- full(x0[, "I"]); A <- full(x0[, "A"]); R <- full(x0[, "R"])
+  pois <- function(mean, cap) pmin(matrix(rpois(length(mean), mean), nrow(mean)), cap)
+  beta <- full(ps$beta); dt_mob <- dt * mob_every
+  leave <- matrix(rep(ps$m * (1 - ps$pi) * dt_mob, each = 5 * n_runs), 5 * n_runs, n)   # mean share leaving a patch
+  cnt <- array(0, c(n_runs, n, 6), dimnames = list(NULL, NULL, c("inf", "sym", "asy", "rI", "rA", "los")))
+  expo <- array(0, c(n_runs, n, 5), dimnames = list(NULL, NULL, c("inf", "E", "I", "A", "R")))
+  moves <- rep(0, n_runs); expo_mob <- rep(0, n_runs); sup <- rep(0, n_runs)
+  keep_at <- round(t_keep / dt); k <- 1; keep <- array(NA_real_, c(length(t_keep), ncol(U_inf), n_runs), dimnames = list(NULL, colnames(U_inf), NULL))
+  n_paths <- 20; paths <- matrix(NA_real_, T_chain + 1, n_paths); paths[1, ] <- rowSums(I + A)[1:n_paths] / N
+  for (st in seq_len(nst)) {
+    Np <- S + E + I + A + R; force <- S * (I + A) / Np
+    inf <- pois(beta * force * dt, S); pr <- pois(ps$lambda * E * dt, E)
+    asy <- matrix(rbinom(length(pr), pr, ps$k), n_runs)
+    rI <- pois(ps$gamma * I * dt, I); rA <- pois(ps$gamma * A * dt, A); los <- pois(ps$omega * R * dt, R)
+    expo[, , "inf"] <- expo[, , "inf"] + force * dt; expo[, , "E"] <- expo[, , "E"] + E * dt
+    expo[, , "I"] <- expo[, , "I"] + I * dt; expo[, , "A"] <- expo[, , "A"] + A * dt; expo[, , "R"] <- expo[, , "R"] + R * dt
+    cnt[, , "inf"] <- cnt[, , "inf"] + inf; cnt[, , "sym"] <- cnt[, , "sym"] + pr - asy; cnt[, , "asy"] <- cnt[, , "asy"] + asy
+    cnt[, , "rI"] <- cnt[, , "rI"] + rI; cnt[, , "rA"] <- cnt[, , "rA"] + rA; cnt[, , "los"] <- cnt[, , "los"] + los
+    S <- S - inf + los; E <- E + inf - pr; I <- I + pr - asy - rI; A <- A + asy - rA; R <- R + rI + rA - los
+    if (st %% mob_every == 0) {                            # movements, proportional mobility
+      X <- rbind(S, E, I, A, R); out <- pois(X * leave, X)
+      expo_mob <- expo_mob + as.vector((S + E + I + A + R) %*% (1 - ps$pi)) * dt_mob
+      moves <- moves + rowSums(matrix(rowSums(out), n_runs))
+      X <- X - out
+      for (q in seq_len(n)) { left <- out[, q]; dest <- setdiff(seq_len(n), q); rem <- 1 - ps$pi[q]
+        for (p in dest) { go <- if (p == dest[length(dest)]) left else rbinom(length(left), left, ps$pi[p] / rem)
+          X[, p] <- X[, p] + go; left <- left - go; rem <- rem - ps$pi[p] } }
+      r <- seq_len(n_runs); S <- X[r, , drop = FALSE]; E <- X[n_runs + r, , drop = FALSE]; I <- X[2 * n_runs + r, , drop = FALSE]
+      A <- X[3 * n_runs + r, , drop = FALSE]; R <- X[4 * n_runs + r, , drop = FALSE]
+    }
+    Z <- cbind(S, E, I, A, R) / N
+    D <- abs(Z - rep(zr[st + 1, ], each = n_runs)); sup <- pmax(sup, D[cbind(seq_len(n_runs), max.col(D, "first"))])
+    if (k <= length(keep_at) && st == keep_at[k]) {
+      keep[k, , ] <- t(sqrt(N) * (Z %*% U_inf - rep(zr[st + 1, ] %*% U_inf, each = n_runs))); k <- k + 1 }
+    if (st %% per_day == 0) paths[st / per_day + 1, ] <- rowSums(I + A)[1:n_paths] / N
+  }
+  # maximum-likelihood estimators: number of transitions / exposure
+  tot <- function(a) apply(a, 1, sum)
+  mle <- data.frame(cnt[, , "inf"] / expo[, , "inf"])
+  names(mle) <- paste0("beta_", seq_len(n))
+  mle$lambda <- tot(cnt[, , c("sym", "asy")]) / tot(expo[, , "E"])
+  mle$kappa  <- tot(cnt[, , "asy"]) / tot(cnt[, , c("sym", "asy")])
+  mle$gamma  <- tot(cnt[, , c("rI", "rA")]) / tot(expo[, , c("I", "A")])
+  mle$omega  <- tot(cnt[, , "los"]) / tot(expo[, , "R"])
+  mle$m      <- moves / expo_mob
+  ok <- is.finite(rowSums(mle)) & mle$gamma > 0 & mle$lambda > 0
+  mle$R0 <- NA_real_
+  mle$R0[ok] <- vapply(which(ok), function(r) R0_ngm(unlist(mle[r, seq_len(n)]), mobility(mle$m[r], ps$pi),
+                                                     mle$lambda[r], mle$gamma[r], mle$kappa[r]), numeric(1))
+  list(N = N, sup = sup, V = keep, paths = paths, mle = mle, x0 = x0, paths_ref = zr[seq(1, nst + 1, by = per_day), ] %*% U_inf[, "Mayotte"])
+}
+N_values <- c(1e3, 1e4, 1e5, sum(P3$N))
+N_label <- function(N) paste0("N = ", format(N, big.mark = " ", scientific = FALSE, trim = TRUE))
+n_runs_chain <- 1000
+sims_chain <- lapply(N_values, sim_chain, n_runs = n_runs_chain)
+i_pk <- 2                                                   # index of the day of the peak in t_keep
+lln_tab <- do.call(rbind, lapply(sims_chain, function(r) data.frame(
+  N = r$N, mean_sup_error = mean(r$sup), sqrtN_x_mean_sup_error = sqrt(r$N) * mean(r$sup),
+  mean_V_peak = mean(r$V[i_pk, "Mayotte", ]), t(apply(r$V[i_pk, , ], 1, sd)), check.names = FALSE)))
+names(lln_tab)[5:8] <- paste0("sd_V_peak_", c("Mamoudzou", "Koungou", "Others", "Mayotte"))
+lln_tab <- rbind(lln_tab, setNames(data.frame(Inf, 0, NA, 0, t(sd_limit[, i_pk])), names(lln_tab)))
+knitr::kable(lln_tab, digits = c(0, 5, 2, 3, 3, 3, 3, 3), row.names = FALSE,
+             caption = paste0("Markov-chain patch model, ", n_runs_chain, " runs per population size. Mean over the runs of the largest distance between the chain and its deterministic limit over ", T_chain, " days (all the proportions); mean of V = sqrt(N) x (infectious proportion - limit) for the island on the day of the peak, and standard deviation of V for each patch and for the island. Last row: limit (N infinite)."))
+lln_slope <- unname(coef(lm(log(mean_sup_error) ~ log(N), lln_tab[is.finite(lln_tab$N), ]))[2])
+round(c(slope_of_log_error_against_log_N = lln_slope), 3)
+```
+
+The mean distance to the deterministic limit decreases like $N^{-1/2}$ (slope
+`r round(lln_slope, 2)` on log scales), and the standard deviation of the rescaled fluctuations
+agrees with the Gaussian limit.
+
+```{r fig-lln, fig.height=2.5, fig.cap="Law of large numbers for the Markov-chain patch model: infectious proportion of the island (symptomatic and asymptomatic, three patches together) in 20 runs of the chain (blue) and in the deterministic limit (black), for four total population sizes."}
+# Methods:
+# 1. Markov chain of the three-patch SEIARS model with proportional mobility (m = 0.02 per day),
+#    simulated by a Poisson scheme (step 0.02 day; movements every 0.1 day) over 200 days.
+# 2. Transmission rates: estimates of January 2021 for the three patches; other parameters in `par0`.
+# 3. Same initial proportions for every population size: 1% of each patch infected at time 0.
+# 4. Blue: 20 runs per population size, daily values of (I + A) summed over the patches;
+#    black: solution of the deterministic patch model from the same initial proportions.
+paths_df <- do.call(rbind, lapply(sims_chain, function(r) data.frame(
+  N = N_label(r$N), day = rep(days_chain, ncol(r$paths)), run = rep(seq_len(ncol(r$paths)), each = T_chain + 1), i = as.vector(r$paths))))
+paths_df$N <- factor(paths_df$N, levels = N_label(N_values))
+det_df <- do.call(rbind, lapply(sims_chain, function(r) data.frame(N = N_label(r$N), day = days_chain, i = as.vector(r$paths_ref))))
+det_df$N <- factor(det_df$N, levels = N_label(N_values))
+ggplot(paths_df, aes(day, 100 * i)) +
+  geom_line(aes(group = run, colour = "Markov chain, 20 runs"), linewidth = 0.25, alpha = 0.5) +
+  geom_line(data = det_df, aes(colour = "Deterministic limit"), linewidth = 0.5) +
+  scale_colour_manual(values = c("Markov chain, 20 runs" = okabe[["blue"]], "Deterministic limit" = "black")) +
+  facet_wrap(~N, nrow = 1) +
+  labs(x = "Days", y = "Infectious (% of the population)") + theme_paper()
+```
+
+```{r fig-clt, fig.height=2.5, fig.cap="Central limit theorem for the Markov-chain patch model: distribution of sqrt(N) x (infectious proportion of the island - limit) on the day of the peak of the deterministic limit, over 1000 runs per population size (bars), and Gaussian density given by the covariance equation (line)."}
+# Methods:
+# 1. Same simulations as in the previous figure, 1000 runs per population size.
+# 2. V = sqrt(N) * (infectious proportion of the island - its deterministic value) on the day
+#    of the peak of the deterministic limit; infectious = I + A summed over the three patches.
+# 3. Bars: histogram of V (density scale). Line: centred Gaussian density whose variance is
+#    u' Sigma(t) u, with Sigma from the covariance equation and u selecting the I and A coordinates.
+V_df <- do.call(rbind, lapply(sims_chain, function(r) data.frame(N = N_label(r$N), V = r$V[i_pk, "Mayotte", ])))
+V_df$N <- factor(V_df$N, levels = N_label(N_values))
+sd_pk <- sd_limit["Mayotte", i_pk]; xs <- seq(-4, 4, length.out = 201) * sd_pk
+ggplot(V_df, aes(V)) +
+  geom_histogram(aes(y = after_stat(density), fill = "Markov chain, 1000 runs"), bins = 25, colour = "white", linewidth = 0.2) +
+  geom_line(data = data.frame(V = xs, d = dnorm(xs, 0, sd_pk)), aes(V, d, colour = "Gaussian limit"), linewidth = 0.5) +
+  scale_fill_manual(values = c("Markov chain, 1000 runs" = okabe[["sky"]])) +
+  scale_colour_manual(values = c("Gaussian limit" = "black")) +
+  facet_wrap(~N, nrow = 1) + coord_cartesian(xlim = range(xs)) +
+  labs(x = "Rescaled fluctuation of the infectious proportion", y = "Density") + theme_paper()
+```
+
+## Maximum-likelihood estimation on simulated trajectories
+
+When the chain is observed completely on $[0, T]$, its likelihood is the product, over the
+transitions, of the rate of each transition and of the exponential waiting times. Each rate is
+a parameter times a known function of the state, so the maximum-likelihood estimators are
+explicit, as for the SIR chain of Tsilefa, Manou-Abi and Raherinirina (2022):
+
+$$\hat\beta_i = \frac{n^{\mathrm{inf}}_i}{\int_0^T S_i (I_i + A_i) / N_i\,dt},\quad
+\hat\lambda = \frac{\sum_i (n^{\mathrm{sym}}_i + n^{\mathrm{asy}}_i)}{\sum_i \int_0^T E_i\,dt},\quad
+\hat\kappa = \frac{\sum_i n^{\mathrm{asy}}_i}{\sum_i (n^{\mathrm{sym}}_i + n^{\mathrm{asy}}_i)},\quad
+\hat\gamma = \frac{\sum_i (n^{\mathrm{rI}}_i + n^{\mathrm{rA}}_i)}{\sum_i \int_0^T (I_i + A_i)\,dt},$$
+
+$\hat\omega = \sum_i n^{\mathrm{los}}_i / \sum_i \int_0^T R_i\,dt$ and, for proportional
+mobility $m_{ij} = m\pi_i$, $\hat m$ is the number of movements divided by
+$\sum_j (1 - \pi_j)\int_0^T N_j\,dt$. The basic reproduction number is estimated by the
+spectral radius of the next-generation matrix computed with the estimates. For large $N$ the
+estimators are asymptotically Gaussian and the relative variance of each is the inverse of
+the expected number of transitions of its type. They are computed on the simulations above.
+
+```{r chain-mle}
+trap <- function(y) sum((y[-1] + y[-length(y)]) / 2)          # daily grid
+Zr <- function(comp) z_ref[, (comp - 1) * n_p + 1:n_p, drop = FALSE]
+nu_ref <- Zr(1) + Zr(2) + Zr(3) + Zr(4) + Zr(5)
+int_inf <- apply(Zr(1) * (Zr(3) + Zr(4)) / nu_ref, 2, trap)
+int_e <- trap(rowSums(Zr(2))); int_ia <- trap(rowSums(Zr(3) + Zr(4))); int_r <- trap(rowSums(Zr(5)))
+int_mob <- trap(nu_ref %*% (1 - pars_chain$pi))
+true_par <- with(pars_chain, c(setNames(beta, paste0("beta_", 1:n_p)), lambda = lambda, kappa = k, gamma = gamma,
+                               omega = omega, m = m, R0 = R0_chain))
+# asymptotic standard deviation of sqrt(N) * (estimator - parameter)
+sd_asym <- with(pars_chain, c(setNames(sqrt(beta / int_inf), paste0("beta_", 1:n_p)), lambda = sqrt(lambda / int_e),
+                              kappa = sqrt(k * (1 - k) / (lambda * int_e)), gamma = sqrt(gamma / int_ia),
+                              omega = sqrt(omega / int_r), m = sqrt(m / int_mob)))
+# R0: delta method with a numerical gradient (the estimators are asymptotically independent)
+R0_of <- function(th) R0_ngm(th[1:n_p], mobility(th[["m"]], pars_chain$pi), th[["lambda"]], th[["gamma"]], th[["kappa"]])
+th0 <- true_par[setdiff(names(true_par), c("omega", "R0"))]
+grad <- vapply(names(th0), function(q) { h <- 1e-6 * th0[[q]]; up <- th0; dn <- th0; up[[q]] <- up[[q]] + h; dn[[q]] <- dn[[q]] - h
+  (R0_of(up) - R0_of(dn)) / (2 * h) }, numeric(1))
+sd_asym[["R0"]] <- sqrt(sum((grad * sd_asym[names(th0)])^2))
+mle_tab <- do.call(rbind, lapply(sims_chain, function(r) do.call(rbind, lapply(names(true_par), function(q) {
+  x <- r$mle[[q]]; x <- x[is.finite(x)]      # a rate has no estimate in a run without any transition of its type
+  data.frame(N = r$N, parameter = q, true = true_par[[q]], mean = mean(x), sd = sd(x),
+             lower = unname(quantile(x, 0.025)), upper = unname(quantile(x, 0.975)),
+             sqrtN_sd = sqrt(r$N) * sd(x), sqrtN_sd_theory = sd_asym[[q]], runs = length(x)) }))))
+mle_tab$relative_bias_percent <- 100 * (mle_tab$mean / mle_tab$true - 1)
+knitr::kable(mle_tab, digits = c(0, 0, 4, 4, 4, 4, 4, 3, 3, 0, 2), row.names = FALSE,
+             caption = paste0("Maximum-likelihood estimators of the Markov-chain patch model over ", n_runs_chain, " runs per population size: mean, standard deviation, 95% range, standard deviation multiplied by sqrt(N) and its asymptotic value. beta_1, beta_2, beta_3: Mamoudzou, Koungou, other communes."))
+```
+
+```{r fig-mle, fig.height=4.2, fig.cap="Maximum-likelihood estimators of the Markov-chain patch model as a function of the total population size: mean over 1000 runs (points) and 95% range (bars) for the three transmission rates, the removal rate, the mobility rate and the basic reproduction number; dashed lines: values used in the simulations."}
+# Methods:
+# 1. Same simulations as for the law of large numbers, 1000 runs per population size.
+# 2. Estimators: number of transitions of each type divided by the corresponding exposure
+#    (integral of S_i (I_i + A_i) / N_i for the infections of patch i, of I + A for removals,
+#    of (1 - pi_j) N_j for movements); R0 is the spectral radius of the next-generation matrix.
+# 3. Point: mean over the runs; bar: 2.5%-97.5% range; dashed line: value used in the simulation.
+lab_par <- c(beta_1 = "Transmission rate, Mamoudzou", beta_2 = "Transmission rate, Koungou",
+             beta_3 = "Transmission rate, others", gamma = "Removal rate",
+             m = "Mobility rate", R0 = "Basic reproduction number")
+dm <- mle_tab[mle_tab$parameter %in% names(lab_par), ]
+dm$panel <- factor(lab_par[dm$parameter], levels = lab_par)
+ggplot(dm, aes(N, mean)) +
+  geom_hline(aes(yintercept = true), linetype = "dashed", linewidth = 0.3) +
+  geom_linerange(aes(ymin = lower, ymax = upper), colour = okabe[["blue"]], linewidth = 0.5) +
+  geom_point(colour = okabe[["blue"]], size = 1.3) +
+  scale_x_log10(breaks = c(1e3, 1e4, 1e5), labels = c("1k", "10k", "100k")) +
+  facet_wrap(~panel, nrow = 2, scales = "free_y") +
+  labs(x = "Total population size N", y = "Estimate (rates per day)") + theme_paper()
+```
+
+## Check of the simulation scheme
+
+The Poisson scheme approximates the continuous-time chain. For $N = 1000$ it is compared with
+an exact simulation of the chain (Gillespie's algorithm).
+
+```{r chain-exact-check}
+gillespie_chain <- function(N, ps = pars_chain) {
+  x <- as.vector(chain_x0(N, ps)); H <- st_chain$H; J <- nrow(H)
+  t <- 0; k <- 1; out <- matrix(NA_real_, length(t_keep), ncol(U_inf))
+  repeat {
+    r <- rates_chain(x, ps); tot <- sum(r); t <- if (tot > 0) t + rexp(1, tot) else Inf
+    while (k <= length(t_keep) && t > t_keep[k]) { out[k, ] <- x %*% U_inf / N; k <- k + 1 }
+    if (k > length(t_keep)) break
+    x <- x + H[sample.int(J, 1, prob = r), ]
+  }
+  out
+}
+n_exact <- 500
+zr1 <- ode(as.vector(sims_chain[[1]]$x0) / N_values[1], days_chain, rhs_chain, pars_chain, method = "lsoda", rtol = 1e-9, atol = 1e-12)[, -1]
+exact <- replicate(n_exact, gillespie_chain(N_values[1]))                 # dates x functionals x runs
+V_exact <- sqrt(N_values[1]) * (exact[, 4, ] - as.vector(zr1[t_keep + 1, ] %*% U_inf[, "Mayotte"]))
+V_scheme <- sims_chain[[1]]$V[, "Mayotte", ]
+check_tab <- data.frame(day = t_keep,
+                        mean_V_exact = rowMeans(V_exact), mean_V_scheme = rowMeans(V_scheme),
+                        sd_V_exact = apply(V_exact, 1, sd), sd_V_scheme = apply(V_scheme, 1, sd),
+                        sd_V_limit = sd_limit["Mayotte", ])
+knitr::kable(check_tab, digits = 3, row.names = FALSE,
+             caption = paste0("N = 1000: rescaled fluctuation of the infectious proportion of the island at three dates, exact simulation (", n_exact, " runs) and Poisson scheme (", n_runs_chain, " runs)."))
+```
+
+## Maximum-likelihood estimates for Mayotte
+
+For Mayotte the chain is not observed completely: only the confirmed cases, that is, the
+symptomatic onsets, are counted by day and by patch. The rates $\lambda$, $\gamma$, $\omega$,
+the proportion $\kappa$ and the mobility rates cannot be estimated from these counts and keep
+the values of `par0`. The transmission rates can: with a rate $\beta_i$ constant over a period,
+the maximum-likelihood estimator applied to the reconstructed trajectory is the ratio of the
+reconstructed infections to the reconstructed exposure over the period: the monthly estimates
+of the reconstruction section are of this form. Its relative standard error is taken as $1/\sqrt{c}$, with $c$ the number of
+confirmed cases of the patch in the period: the infections are not observed but deduced from
+the cases, so the information is that of the cases. This standard error does not include the
+uncertainty of the reconstruction itself (smoothing, fixed parameters), and is therefore a
+lower bound.
+
+```{r mle-mayotte}
+# estimate of beta_i over a set of days, with its standard error (relative: 1 / sqrt(cases))
+mle_estimate <- function(rec, sel) {
+  inf <- colSums(rec$inc[sel, , drop = FALSE]); expo <- colSums((rec$S * (rec$I + rec$A) / rec$N)[sel, , drop = FALSE])
+  cases <- colSums(rec$P$Y[sel, , drop = FALSE]); beta <- inf / expo; se_rel <- 1 / sqrt(cases)
+  data.frame(patch = rec$P$names, cases = cases, infections = inf, beta = beta, se_beta = beta * se_rel,
+             local_R = beta / rec$par$gamma, lower = beta / rec$par$gamma * exp(-1.96 * se_rel),
+             upper = beta / rec$par$gamma * exp(1.96 * se_rel), relative_se_percent = 100 * se_rel)
+}
+mle_month <- do.call(rbind, lapply(months, function(mo) cbind(month = mo, mle_estimate(rec3, month_id == mo))))
+rownames(mle_month) <- NULL
+stopifnot(isTRUE(all.equal(matrix(mle_month$beta, ncol = P3$n, byrow = TRUE), unname(rec3$beta_month), check.attributes = FALSE)))
+mle_month_kept <- mle_month[mle_month$month != "2020-03", ]            # March 2020: imported cases
+# months with the highest estimates of each wave
+months_shown <- c("2020-04", "2021-01", "2021-12")
+mle_mayotte <- mle_month[mle_month$month %in% months_shown, ]
+knitr::kable(mle_mayotte, digits = c(0, 0, 0, 0, 4, 4, 2, 2, 2, 1), row.names = FALSE,
+             caption = "Maximum-likelihood estimates of the transmission rates of the Markov-chain patch model (three patches, no mobility) for the month with the highest estimates of each wave: confirmed cases, reconstructed infections, estimate of beta (per day) and its standard error, local reproduction number beta / gamma with its 95% confidence interval.")
+rse <- mle_month_kept$relative_se_percent
+rse_sum <- c(quantile(rse, c(0, 0.25, 0.5, 0.75, 1)), patch_months = length(rse),
+             patch_months_with_fewer_than_30_cases = sum(mle_month_kept$cases < 30))
+round(rse_sum, 1)
+# Is the transmission rate the same in the three patches? Wald test on the log scale, by month
+homog <- do.call(rbind, lapply(setdiff(months, "2020-03"), function(mo) { d <- mle_month[mle_month$month == mo, ]
+  lb <- log(d$beta); w <- d$cases; Q <- sum(w * (lb - sum(w * lb) / sum(w))^2)
+  data.frame(month = mo, Q = Q, p_value = pchisq(Q, df = nrow(d) - 1, lower.tail = FALSE)) }))
+homog_sum <- c(months = nrow(homog), p_below_0.05 = sum(homog$p_value < 0.05),
+               p_below_0.05_Bonferroni = sum(homog$p_value < 0.05 / nrow(homog)))
+homog_sum
+homog$month[homog$p_value < 0.05 / nrow(homog)]
+```
+
+The relative standard error of a monthly estimate is `r round(rse_sum[["50%"]])`% in median over
+the patches and the months; it exceeds 18% in the `r rse_sum[["patch_months_with_fewer_than_30_cases"]]`
+patch-months with fewer than 30 cases. The test of equal transmission rates in the three
+patches rejects at the 5% level in `r homog_sum[["p_below_0.05"]]` of the `r homog_sum[["months"]]`
+months, and in `r homog_sum[["p_below_0.05_Bonferroni"]]` after a Bonferroni correction. As the standard
+errors are lower bounds, these counts are upper bounds.
+
+```{r fig-mle-mayotte, fig.height=3.2, fig.cap="Maximum-likelihood estimates of the monthly local reproduction number beta_i / gamma of each patch (three-patch system, no mobility), April 2020 to January 2022 (January 2022: 1 to 11 January), with 95% confidence intervals."}
+# Methods:
+# 1. beta_i of the month: reconstructed infections of patch i divided by the reconstructed
+#    exposure, the integral of S_i (I_i + A_i) / N_i (three-patch system, no mobility).
+# 2. It is divided by gamma; the y-axis is on a log scale.
+# 3. Bars: 95% confidence interval, estimate x exp(+-1.96 / sqrt(c)), c = confirmed cases of the
+#    patch in the month; the uncertainty of the reconstruction is not included.
+# 4. March 2020 (imported cases) is left out.
+dmm <- mle_month_kept
+dmm$date <- as.Date(paste0(dmm$month, "-01")); dmm$patch <- factor(dmm$patch, levels = P3$names)
+ggplot(dmm, aes(date, local_R, colour = patch)) +
+  geom_hline(yintercept = 1, linetype = "dashed", linewidth = 0.3) +
+  geom_linerange(aes(ymin = lower, ymax = upper), linewidth = 0.4) + geom_point(size = 0.9) +
+  scale_colour_manual(values = cols_patch[P3$names], guide = "none") +
+  scale_y_log10(breaks = c(0.25, 0.5, 1, 2, 4), labels = c("0.25", "0.5", "1", "2", "4")) +
+  scale_x_date(breaks = as.Date(c("2020-07-01", "2021-01-01", "2021-07-01")), date_labels = "%b %Y") +
+  facet_wrap(~patch, nrow = 1) +
+  labs(x = NULL, y = expression(hat(beta)[i] / gamma)) + theme_paper()
+```
+
+# Exported tables
+
+```{r exports}
+write.csv(round(sweep(rowsum(rec3$C, month_id)[months, ], 2, P3$N, "/") * 1e4, 2),
+          "outputs_spatial/monthly_incidence_per_10000_3patches_smoothed.csv")
+write.csv(cmp, "outputs_spatial/R_8Jan2022_notebook_vs_dashboard.csv", row.names = FALSE)
+write.csv(merge(tile_grid[, c("name", "code", "insee")],
+                communes[, c("name", "population", "cases_total", "cum_incidence_10k")], by = "name"),
+          "outputs_spatial/communes_codes_population_cases.csv", row.names = FALSE)
+write.csv(lln_tab, "outputs_spatial/markov_patch_lln_clt.csv", row.names = FALSE)
+write.csv(mle_tab, "outputs_spatial/markov_patch_mle_simulations.csv", row.names = FALSE)
+write.csv(mle_month, "outputs_spatial/beta_mle_monthly_standard_errors_3patches_m0.csv", row.names = FALSE)
+write.csv(rt_all, "outputs_spatial/R_island_alpha_stable.csv", row.names = FALSE)
+write.csv(gt_tab, "outputs_spatial/serial_interval_alpha_stable_mixtures.csv", row.names = FALSE)
+list.files("outputs_spatial")
+```
+
+# Session information
+
+```{r session}
+sessionInfo()
+```
